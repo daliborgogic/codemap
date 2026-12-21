@@ -27,6 +27,7 @@ struct TsConfig {
 /// adding or deleting a target file immediately updates unmodified importers.
 pub fn resolve_edges(tx: &Transaction<'_>, root: &Path) -> Result<()> {
     let tsconfig = load_tsconfig(root);
+    let rust_crate = load_rust_crate_info(root);
 
     let mut path_to_id: HashMap<String, i64> = HashMap::new();
     let mut id_to_path: HashMap<i64, String> = HashMap::new();
@@ -92,7 +93,9 @@ pub fn resolve_edges(tx: &Transaction<'_>, root: &Path) -> Result<()> {
         };
         let lang = id_to_lang.get(&src_file_id).map(|s| s.as_str()).unwrap_or("");
         let resolved = match lang {
-            "rust" => resolve_rust_module(src_path, &target_module, &path_to_id),
+            "rust" => {
+                resolve_rust_module(src_path, &target_module, rust_crate.as_ref(), &path_to_id)
+            }
             "typescript" | "vue_html" => {
                 resolve_ts_module(src_path, &target_module, &tsconfig, &path_to_id)
             }
@@ -242,6 +245,7 @@ fn probe_ts_candidates(base: &str, path_to_id: &HashMap<String, i64>) -> Option<
 fn resolve_rust_module(
     src_path: &str,
     specifier: &str,
+    rust_crate: Option<&(String, String)>,
     path_to_id: &HashMap<String, i64>,
 ) -> Option<i64> {
     let spec = specifier.trim();
@@ -249,22 +253,19 @@ fn resolve_rust_module(
         return None;
     }
 
-    // External `mod foo;` declaration inside a Rust file.
-    if let Some(mod_name) = spec.strip_prefix("mod::") {
-        let base_dir = rust_module_dir(src_path);
-        for cand in [
-            normalize_posix_join(&base_dir, &format!("{mod_name}.rs")),
-            normalize_posix_join(&base_dir, &format!("{mod_name}/mod.rs")),
-        ] {
-            if let Some(&id) = path_to_id.get(&cand) {
-                return Some(id);
-            }
-        }
-        return None;
-    }
-
-    let (base_dir, segments): (String, Vec<&str>) = if let Some(rest) = spec.strip_prefix("crate::") {
-        let crate_src = find_rust_crate_src(src_path);
+    let (base_dir, segments): (String, Vec<&str>) = if let Some(rest) = spec.strip_prefix("mod::") {
+        // External `mod foo;` declaration or qualified child call `foo::bar`.
+        (rust_module_dir(src_path), rest.split("::").collect())
+    } else if let Some(rest) = spec.strip_prefix("crate::") {
+        let crate_src = find_rust_crate_src(src_path, rust_crate);
+        (crate_src, rest.split("::").collect())
+    } else if let Some(rest) = rust_crate.and_then(|(name, _)| {
+        spec.strip_prefix(name.as_str())
+            .and_then(|s| s.strip_prefix("::"))
+    }) {
+        let crate_src = rust_crate
+            .map(|(_, dir)| dir.clone())
+            .unwrap_or_else(|| find_rust_crate_src(src_path, rust_crate));
         (crate_src, rest.split("::").collect())
     } else if let Some(rest) = spec.strip_prefix("self::") {
         (rust_module_dir(src_path), rest.split("::").collect())
@@ -284,7 +285,8 @@ fn resolve_rust_module(
         return None;
     }
 
-    // Walk longest matching module prefix (handles `crate::db::queries::get_meta` -> `src/db/queries.rs`).
+    // Walk longest matching module prefix (handles `crate::db::queries::get_meta` -> `src/db/queries.rs`,
+    // `code_map::db::open_db` -> `src/db/mod.rs`, and `mod::queries::get_meta` -> `src/db/queries.rs`).
     for len in (1..=segments.len()).rev() {
         let joined = segments[..len].join("/");
         for cand in [
@@ -300,14 +302,60 @@ fn resolve_rust_module(
     None
 }
 
-fn find_rust_crate_src(src_path: &str) -> String {
+fn find_rust_crate_src(src_path: &str, rust_crate: Option<&(String, String)>) -> String {
     if let Some(pos) = src_path.find("/src/") {
         return src_path[..pos + 4].to_string();
     }
     if src_path.starts_with("src/") {
         return "src".to_string();
     }
-    String::new()
+    if let Some((_, dir)) = rust_crate {
+        return dir.clone();
+    }
+    "src".to_string()
+}
+
+/// Reads `<root>/Cargo.toml` to resolve the crate's normalized library name
+/// (`[lib] name` if present, otherwise `[package] name`, with `-` -> `_`) and its source dir.
+fn load_rust_crate_info(root: &Path) -> Option<(String, String)> {
+    let raw = fs::read_to_string(root.join("Cargo.toml")).ok()?;
+    let mut section = String::new();
+    let mut lib_name: Option<String> = None;
+    let mut pkg_name: Option<String> = None;
+    let mut lib_path: Option<String> = None;
+
+    for line in raw.lines() {
+        let trimmed = line.split('#').next().unwrap_or("").trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            section = trimmed[1..trimmed.len() - 1].trim().to_string();
+            continue;
+        }
+        let Some((k, v)) = trimmed.split_once('=') else {
+            continue;
+        };
+        let key = k.trim();
+        let val = v.trim().trim_matches(|c| c == '"' || c == '\'');
+        if val.is_empty() {
+            continue;
+        }
+        match (section.as_str(), key) {
+            ("lib", "name") => lib_name = Some(val.replace('-', "_")),
+            ("lib", "path") => lib_path = Some(val.to_string()),
+            ("package", "name") => pkg_name = Some(val.replace('-', "_")),
+            _ => {}
+        }
+    }
+
+    let name = lib_name.or(pkg_name)?;
+    let src_dir = lib_path
+        .as_deref()
+        .map(parent_dir)
+        .filter(|d| !d.is_empty())
+        .unwrap_or_else(|| "src".to_string());
+    Some((name, src_dir))
 }
 
 fn rust_module_dir(src_path: &str) -> String {

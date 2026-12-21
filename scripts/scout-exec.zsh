@@ -18,13 +18,16 @@ if [[ ! -f "$SCOUT_PROMPT" ]]; then
   exit 1
 fi
 
-# Privremeni fajl unutar gitdir-a (radi i za worktree) da nikada ne prlja git status
+# Privremeni fajlovi unutar gitdir-a (radi i za worktree) da nikada ne prljaju git status
 GIT_DIR_PATH="$(git rev-parse --git-dir 2>/dev/null || true)"
 if [[ -n "$GIT_DIR_PATH" && -d "$GIT_DIR_PATH" ]]; then
   PACK_FILE="$GIT_DIR_PATH/scout-pack.md"
+  PROMPT_FILE="$GIT_DIR_PATH/scout-prompt.tmp"
 else
   PACK_FILE="/tmp/code-map-scout-pack.md"
+  PROMPT_FILE="/tmp/code-map-scout-prompt.tmp"
 fi
+trap 'rm -f "$PROMPT_FILE"' EXIT
 
 # Konfigurabilni CLI alati (prilagodi po želji kroz env promenljive)
 SCOUT_CMD="${SCOUT_CMD:-gemini -m gemini-2.5-flash -p -}"
@@ -37,7 +40,8 @@ echo "→ [1/3] Pokrećem Scout fazu..."
 {
   cat "$SCOUT_PROMPT"
   printf "\n\n---\n## Task\n%s\n" "$TASK"
-} | eval "$SCOUT_CMD" > "$PACK_FILE"
+} > "$PROMPT_FILE"
+eval "$SCOUT_CMD" < "$PROMPT_FILE" > "$PACK_FILE"
 
 # 2. Automatska provera (read-only + ne-prazan izlaz + budžet + struktura)
 STATUS_AFTER="$(git status --porcelain 2>/dev/null || true)"
@@ -100,4 +104,5 @@ echo "→ [3/3] Prosleđujem Context Pack Executoru..."
   printf "Execute the following task using the verified Scout Context Pack below. Follow the Executor Mode rules in AGENTS.md.\n\n"
   printf "## Task\n%s\n\n" "$TASK"
   cat "$PACK_FILE"
-} | eval "$EXEC_CMD"
+} > "$PROMPT_FILE"
+eval "$EXEC_CMD" < "$PROMPT_FILE"

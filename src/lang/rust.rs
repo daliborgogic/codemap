@@ -210,6 +210,7 @@ impl<'a> RsCtx<'a> {
                         } else {
                             let sig = normalize_signature(node_text(node, self.source), 220);
                             self.push_symbol(name.clone(), "mod", sig, node, parent_idx, self.is_pub(node));
+                            self.use_map.insert(name.clone(), format!("mod::{name}"));
                             self.edges.push(ExtractedEdge {
                                 source_symbol_index: parent_idx,
                                 target_name: name.clone(),

@@ -302,3 +302,102 @@ fn fts5_handles_camel_snake_and_punctuation_queries() {
     let ranked = rank_files_and_symbols(&conn, &["map-repo".to_string()]).unwrap();
     assert_eq!(ranked.files[0].file.path, "src/map-repo.ts");
 }
+
+#[test]
+fn resolves_rust_crate_name_imports_and_external_mod_calls_only() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+
+    write_file(
+        root,
+        "Cargo.toml",
+        r#"[package]
+name = "my-demo-app"
+version = "0.1.0"
+
+[lib]
+name = "demo_lib"
+path = "src/lib.rs"
+"#,
+    );
+    write_file(
+        root,
+        "src/db/mod.rs",
+        r#"pub mod queries;
+pub fn open_db() -> usize {
+    queries::get_meta()
+}
+#[cfg(test)]
+mod tests {
+    pub fn helper_inline() {}
+}
+"#,
+    );
+    write_file(root, "src/db/queries.rs", "pub fn get_meta() -> usize { 7 }\n");
+    write_file(root, "src/lib.rs", "pub mod db;\n");
+    write_file(
+        root,
+        "src/main.rs",
+        "use demo_lib::db::open_db;\nfn main() { let _ = open_db(); }\n",
+    );
+    write_file(
+        root,
+        "tests/it.rs",
+        "use demo_lib::db::open_db;\n#[test]\nfn t() { let v = open_db(); assert_eq!(v, 7); }\n",
+    );
+
+    let mut conn = open_db(&root.join(".code-map.db")).unwrap();
+    let reg = GrammarRegistry::new();
+    sync_repo(&mut conn, root, &reg).unwrap();
+
+    // 1. Crate-name import call from src/main.rs resolves to src/db/mod.rs
+    let main_call: Option<String> = conn
+        .query_row(
+            "SELECT tf.path FROM edges e
+             JOIN files sf ON sf.id = e.source_file_id
+             LEFT JOIN files tf ON tf.id = e.target_file_id
+             WHERE sf.path = 'src/main.rs' AND e.kind = 'calls' AND e.target_name = 'open_db'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(main_call.as_deref(), Some("src/db/mod.rs"));
+
+    // 2. Crate-name import call from tests/it.rs resolves to src/db/mod.rs
+    let test_call: Option<String> = conn
+        .query_row(
+            "SELECT tf.path FROM edges e
+             JOIN files sf ON sf.id = e.source_file_id
+             LEFT JOIN files tf ON tf.id = e.target_file_id
+             WHERE sf.path = 'tests/it.rs' AND e.kind = 'calls' AND e.target_name = 'open_db'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(test_call.as_deref(), Some("src/db/mod.rs"));
+
+    // 3. Local external `mod queries;` call `queries::get_meta()` resolves to src/db/queries.rs
+    let mod_call: Option<String> = conn
+        .query_row(
+            "SELECT tf.path FROM edges e
+             JOIN files sf ON sf.id = e.source_file_id
+             LEFT JOIN files tf ON tf.id = e.target_file_id
+             WHERE sf.path = 'src/db/mod.rs' AND e.kind = 'calls' AND e.target_name = 'get_meta'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(mod_call.as_deref(), Some("src/db/queries.rs"));
+
+    // 4. Inline `mod tests { ... }` must NOT emit an external `mod::tests` import edge
+    let inline_mod_edge: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM edges e
+             JOIN files sf ON sf.id = e.source_file_id
+             WHERE sf.path = 'src/db/mod.rs' AND e.target_module = 'mod::tests'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(inline_mod_edge, 0, "inline mod blocks must not be registered in use_map/imports");
+}

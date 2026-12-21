@@ -74,7 +74,7 @@ pub struct TraceSymbolResult {
 }
 
 impl TraceSymbolResult {
-    pub fn render_text(&self) -> String {
+    pub fn render_text_unclamped(&self) -> String {
         let mut out = String::new();
         out.push_str(&format!(
             "# trace {} [depth={}, ~{}/{} tok]\n",
@@ -131,7 +131,11 @@ impl TraceSymbolResult {
         if self.truncated {
             out.push_str("\n... (trimmed to fit token budget)\n");
         }
-        clamp_to_budget(out, self.budget_tokens)
+        out
+    }
+
+    pub fn render_text(&self) -> String {
+        clamp_to_budget(self.render_text_unclamped(), self.budget_tokens)
     }
 }
 
@@ -253,10 +257,20 @@ pub fn run_trace_symbol(
     let primary = candidates.remove(0);
     let other_matches: Vec<SymbolDef> = candidates.into_iter().take(5).map(|c| c.def).collect();
 
+    // Load lowercase repository symbol names ONCE so unresolved callee filtering is O(1) instead
+    // of executing a correlated EXISTS(LOWER(name)...) subquery per edge.
+    let mut known_symbols: HashSet<String> = HashSet::new();
+    {
+        let mut s = conn.prepare("SELECT DISTINCT LOWER(name) FROM symbols")?;
+        for r in s.query_map([], |row| row.get::<_, String>(0))? {
+            known_symbols.insert(r?);
+        }
+    }
+
     // Depth 1: callers pointing to (primary.file_id, primary.def.name)
     let mut callers = query_callers(conn, primary.file_id, &primary.def.name, 1)?;
     let mut imported_by = query_imported_by(conn, primary.file_id, 1)?;
-    let mut callees = query_callees(conn, primary.sym_id, 1)?;
+    let mut callees = query_callees(conn, primary.sym_id, 1, &known_symbols)?;
     let mut imports = query_imports(conn, primary.file_id, 1)?;
 
     // Depth 2 expansion (cycle-safe)
@@ -307,7 +321,7 @@ pub fn run_trace_symbol(
             .collect();
         for (tfile, tname) in d1_callee_targets {
             if let Ok(Some(tsym_id)) = find_symbol_id(conn, &tfile, &tname) {
-                for e in query_callees(conn, tsym_id, 2)? {
+                for e in query_callees(conn, tsym_id, 2, &known_symbols)? {
                     if seen_callees.insert((e.file.clone(), e.target.clone())) {
                         callees.push(e);
                     }
@@ -361,7 +375,7 @@ pub fn run_trace_symbol(
     // Enforce strict token budget by trimming lowest-priority items first:
     // other_matches -> depth-2 hops -> unresolved callees -> imports -> imported_by -> callers -> co_changes
     let recalc = |r: &mut TraceSymbolResult| {
-        r.estimated_tokens = estimate_tokens(&r.render_text());
+        r.estimated_tokens = estimate_tokens(&r.render_text_unclamped());
     };
     recalc(&mut result);
 
@@ -523,16 +537,63 @@ fn query_imported_by(conn: &Connection, target_file_id: i64, depth: u8) -> Resul
     Ok(out)
 }
 
-fn query_callees(conn: &Connection, source_sym_id: i64, depth: u8) -> Result<Vec<TraceEdge>> {
+const MAX_UNRESOLVED_CALLEES: usize = 5;
+
+const GENERIC_CALLEE_STOPLIST: &[&str] = &[
+    "new",
+    "from",
+    "into",
+    "default",
+    "clone",
+    "map",
+    "filter",
+    "get",
+    "set",
+    "push",
+    "pop",
+    "len",
+    "to_string",
+    "tostring",
+    "ok",
+    "err",
+    "some",
+    "none",
+    "unwrap",
+    "expect",
+    "is_empty",
+    "contains",
+    "insert",
+    "remove",
+    "iter",
+    "collect",
+    "join",
+    "split",
+    "trim",
+    "format",
+    "log",
+    "warn",
+    "error",
+    "info",
+    "debug",
+];
+
+fn query_callees(
+    conn: &Connection,
+    source_sym_id: i64,
+    depth: u8,
+    known_symbols: &HashSet<String>,
+) -> Result<Vec<TraceEdge>> {
     let mut stmt = conn.prepare(
         "SELECT COALESCE(tf.path, ''), e.target_name, e.kind, e.target_file_id IS NOT NULL
          FROM edges e
          LEFT JOIN files tf ON tf.id = e.target_file_id
-         WHERE e.source_symbol_id = ?1 AND e.kind IN ('calls', 'extends', 'implements', 'references')
+         WHERE e.source_symbol_id = ?1
+           AND e.kind IN ('calls', 'extends', 'implements', 'references')
          ORDER BY (e.target_file_id IS NOT NULL) DESC, COALESCE(tf.path, '') ASC, e.target_name ASC",
     )?;
     let mut seen = HashSet::new();
     let mut out = Vec::new();
+    let mut unresolved_count = 0usize;
     let rows = stmt.query_map(params![source_sym_id], |r| {
         let path: String = r.get(0)?;
         let target: String = r.get(1)?;
@@ -550,7 +611,19 @@ fn query_callees(conn: &Connection, source_sym_id: i64, depth: u8) -> Result<Vec
     })?;
     for row in rows {
         let e = row?;
+        if !e.resolved {
+            let lower = e.target.to_lowercase();
+            if !known_symbols.contains(&lower)
+                || GENERIC_CALLEE_STOPLIST.contains(&lower.as_str())
+                || unresolved_count >= MAX_UNRESOLVED_CALLEES
+            {
+                continue;
+            }
+        }
         if seen.insert((e.file.clone(), e.target.clone(), e.kind.clone())) {
+            if !e.resolved {
+                unresolved_count += 1;
+            }
             out.push(e);
         }
     }

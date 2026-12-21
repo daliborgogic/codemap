@@ -5,7 +5,7 @@ use rusqlite::Connection;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-pub const SCHEMA_VERSION: &str = "1";
+pub const SCHEMA_VERSION: &str = "2";
 const SCHEMA_SQL: &str = include_str!("schema.sql");
 const EXCLUDE_PATTERN: &str = ".code-map.db*";
 

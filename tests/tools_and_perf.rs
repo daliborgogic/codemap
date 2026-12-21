@@ -14,7 +14,12 @@ use std::time::{Duration, Instant};
 use tempfile::TempDir;
 
 fn bin_path() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_code-map"))
+    let release = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/release/code-map");
+    if release.is_file() {
+        release
+    } else {
+        PathBuf::from(env!("CARGO_BIN_EXE_code-map"))
+    }
 }
 
 #[test]
@@ -117,6 +122,8 @@ export function handleRequest(id: string): number {
     );
     assert!(m1_txt.contains("src/core.ts"));
     assert!(!m1_txt.contains("const base ="), "map_repo must NOT leak implementation bodies");
+    assert!(!m1_txt.contains("[truncated]"), "map_repo should prune symbols/files cleanly instead of hard-truncating:\n{m1_txt}");
+    assert!(m1.included_files < m1.total_files || m1.included_symbols < m1.total_symbols);
 
     // Deterministic output on repeated call
     let m2 = run_map_repo(
@@ -250,6 +257,57 @@ export function handleRequest(id: string): number {
     assert!(estimate_tokens(&clamped) <= 25);
     let clamped_tiny = code_map::tools::budget::clamp_to_budget("čćšđž—test".repeat(10), 3);
     assert!(estimate_tokens(&clamped_tiny) <= 3);
+
+    // Unresolved generic/stdlib calls are filtered out; repo-symbol unresolved hypotheses capped at 5.
+    write_file(
+        root,
+        "src/noise.ts",
+        r#"export function customA() {}
+export function customB() {}
+export function customC() {}
+export function customD() {}
+export function customE() {}
+export function customF() {}
+export function customG() {}
+export function new() {}
+export function get() {}
+export function toString() {}
+export function noisyCaller(obj: any) {
+  obj.new();
+  obj.get();
+  obj.toString();
+  obj.unknownExternal();
+  obj.customA();
+  obj.customB();
+  obj.customC();
+  obj.customD();
+  obj.customE();
+  obj.customF();
+  obj.customG();
+}
+"#,
+    );
+    let tr_noisy = run_trace_symbol(
+        &mut conn,
+        root,
+        &reg,
+        &TraceSymbolOptions {
+            name: "noisyCaller".to_string(),
+            depth: 1,
+            budget: 1200,
+        },
+    )
+    .unwrap();
+    let unresolved: Vec<&str> = tr_noisy
+        .callees
+        .iter()
+        .filter(|e| !e.resolved)
+        .map(|e| e.target.as_str())
+        .collect();
+    assert!(unresolved.len() <= 5, "expected <=5 unresolved callees, got {unresolved:?}");
+    for banned in ["new", "get", "toString", "unknownExternal"] {
+        assert!(!unresolved.contains(&banned), "unexpected noise callee '{banned}' in {unresolved:?}");
+    }
 
     // CLI `--json` output parses cleanly
     let out = Command::new(bin_path())

@@ -95,7 +95,37 @@ fn self_repo_smoke_indexes_rust_and_schema_sql_and_real_co_changes() {
         "expected real co_changes for src/index/git.rs from phase 2 commit"
     );
 
-    // 3. read_slice on schema.sql symbols_fts returns exact FTS5 DDL
+    // 3. trace_symbol --name open_db finds src/main.rs + src/mcp/mod.rs callers and queries.rs callees
+    let tr_open = run_trace_symbol(
+        &mut conn,
+        &repo_root,
+        &reg,
+        &TraceSymbolOptions {
+            name: "open_db".to_string(),
+            depth: 1,
+            budget: 1200,
+        },
+    )
+    .unwrap();
+    assert!(
+        tr_open.callers.iter().any(|e| e.file == "src/main.rs"),
+        "expected src/main.rs calling open_db via code_map crate import; got {:?}",
+        tr_open.callers
+    );
+    assert!(
+        tr_open.callers.iter().any(|e| e.file == "src/mcp/mod.rs"),
+        "expected src/mcp/mod.rs calling open_db"
+    );
+    assert!(
+        tr_open
+            .callees
+            .iter()
+            .any(|e| e.resolved && e.file == "src/db/queries.rs" && e.target == "get_meta"),
+        "expected queries::get_meta resolved to src/db/queries.rs; got {:?}",
+        tr_open.callees
+    );
+
+    // 4. read_slice on schema.sql symbols_fts returns exact FTS5 DDL
     let sl_res = run_read_slice(
         &mut conn,
         &repo_root,

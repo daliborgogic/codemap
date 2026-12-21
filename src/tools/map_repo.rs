@@ -59,7 +59,7 @@ pub struct MapRepoResult {
 }
 
 impl MapRepoResult {
-    pub fn render_text(&self) -> String {
+    pub fn render_text_unclamped(&self) -> String {
         let mut out = String::new();
         let focus_desc = if self.focus.is_empty() {
             "centrality".to_string()
@@ -97,7 +97,11 @@ impl MapRepoResult {
             ));
         }
 
-        clamp_to_budget(out, self.budget_tokens)
+        out
+    }
+
+    pub fn render_text(&self) -> String {
+        clamp_to_budget(self.render_text_unclamped(), self.budget_tokens)
     }
 }
 
@@ -119,44 +123,117 @@ pub fn run_map_repo(
         line_count: usize,
         score: f64,
         matched_focus: bool,
-        syms: Vec<(crate::graph::ranking::RankedSymbol, bool)>,
+        header_chars: usize,
+        syms: Vec<(crate::graph::ranking::RankedSymbol, bool, usize)>,
     }
 
     let mut states: Vec<FileState> = ranked
         .files
         .into_iter()
-        .map(|rf| FileState {
-            path: rf.file.path,
-            language: rf.file.language,
-            line_count: rf.file.line_count,
-            score: rf.score,
-            matched_focus: rf.matched_focus,
-            syms: rf.symbols.into_iter().map(|s| (s, true)).collect(),
+        .map(|rf| {
+            // Reserve ~14 chars per file for optional `, +NN more` suffix while estimating.
+            let header_chars = format!("\n{} ({}, {}L, +99 more)\n", rf.file.path, rf.file.language, rf.file.line_count)
+                .chars()
+                .count();
+            let syms = rf
+                .symbols
+                .into_iter()
+                .map(|s| {
+                    let line_chars = format!(
+                        "  L{}-L{} [{}] {}\n",
+                        s.symbol.start_line, s.symbol.end_line, s.symbol.kind, s.symbol.signature
+                    )
+                    .chars()
+                    .count();
+                    (s, true, line_chars)
+                })
+                .collect();
+            FileState {
+                path: rf.file.path,
+                language: rf.file.language,
+                line_count: rf.file.line_count,
+                score: rf.score,
+                matched_focus: rf.matched_focus,
+                header_chars,
+                syms,
+            }
         })
         .collect();
 
-    // Global drop order for symbols: lowest (file_score_rank, symbol_score) first,
-    // while keeping each file's top symbol until file-dropping phase.
-    let mut drop_candidates: Vec<(usize, usize, f64, f64)> = Vec::new();
-    for (fi, st) in states.iter().enumerate() {
-        for (si, (rs, _)) in st.syms.iter().enumerate() {
-            drop_candidates.push((fi, si, rs.score, st.score));
+    // Base header + footer allowance (~140 chars).
+    let base_chars: usize = 160;
+    let budget_chars = budget.saturating_mul(4);
+    let mut total_chars: usize = base_chars
+        + states
+            .iter()
+            .map(|st| st.header_chars + st.syms.iter().map(|(_, _, lc)| *lc).sum::<usize>())
+            .sum::<usize>();
+
+    let mut file_limit = states.len();
+
+    if total_chars > budget_chars {
+        // Phase A: drop lower-ranked symbols first, prioritizing symbols in higher-ranked / focused files.
+        let mut drop_candidates: Vec<(usize, usize, f64)> = Vec::new();
+        for (fi, st) in states.iter().enumerate() {
+            let file_weight = 1.0 + st.score * 20.0 + if st.matched_focus { 2.0 } else { 0.0 };
+            for (si, (rs, _, _)) in st.syms.iter().enumerate() {
+                let keep_value = file_weight * (1.0 + rs.score);
+                drop_candidates.push((fi, si, keep_value));
+            }
+        }
+        drop_candidates.sort_by(|a, b| {
+            a.2.total_cmp(&b.2)
+                .then_with(|| b.0.cmp(&a.0))
+                .then_with(|| b.1.cmp(&a.1))
+        });
+
+        let mut kept_per_file: Vec<usize> = states.iter().map(|st| st.syms.len()).collect();
+
+        // First drop symbols from files that have >1 symbol, or from low-ranked non-focus files.
+        for (fi, si, _) in &drop_candidates {
+            if total_chars <= budget_chars {
+                break;
+            }
+            if kept_per_file[*fi] <= 1 && states[*fi].matched_focus {
+                continue;
+            }
+            let lc = states[*fi].syms[*si].2;
+            if states[*fi].syms[*si].1 {
+                states[*fi].syms[*si].1 = false;
+                total_chars = total_chars.saturating_sub(lc);
+                kept_per_file[*fi] -= 1;
+            }
+        }
+
+        // Drop trailing empty files (files that lost all symbols) before touching focused symbols.
+        while file_limit > 0 && kept_per_file[file_limit - 1] == 0 {
+            let fi = file_limit - 1;
+            total_chars = total_chars.saturating_sub(states[fi].header_chars);
+            file_limit -= 1;
+        }
+
+        // Phase B: if still over budget, drop lowest-ranked files from the end.
+        while total_chars > budget_chars && file_limit > 0 {
+            let fi = file_limit - 1;
+            let file_sym_chars: usize = states[fi]
+                .syms
+                .iter()
+                .filter(|(_, keep, _)| *keep)
+                .map(|(_, _, lc)| *lc)
+                .sum();
+            total_chars = total_chars.saturating_sub(states[fi].header_chars + file_sym_chars);
+            file_limit -= 1;
         }
     }
-    drop_candidates.sort_by(|a, b| {
-        a.2.total_cmp(&b.2)
-            .then_with(|| a.3.total_cmp(&b.3))
-            .then_with(|| b.0.cmp(&a.0))
-            .then_with(|| b.1.cmp(&a.1))
-    });
 
+    // Build final result ONCE (O(N)), then trim exact residual if formatting differed by a few chars.
     let build = |states: &[FileState], file_limit: usize| -> MapRepoResult {
         let mut files_out = Vec::with_capacity(file_limit);
         let mut included_symbols = 0usize;
         for st in &states[..file_limit] {
             let mut syms_out = Vec::new();
             let mut omitted = 0usize;
-            for (rs, keep) in &st.syms {
+            for (rs, keep, _) in &st.syms {
                 if *keep {
                     syms_out.push(MapSymbol {
                         name: rs.symbol.name.clone(),
@@ -198,76 +275,16 @@ pub fn run_map_repo(
             included_symbols,
             files: files_out,
         };
-        res.estimated_tokens = estimate_tokens(&res.render_text());
+        res.estimated_tokens = estimate_tokens(&res.render_text_unclamped());
         res
     };
 
-    let mut file_limit = states.len();
     let mut current = build(&states, file_limit);
-
-    if current.estimated_tokens > budget {
-        // Phase A: iteratively drop lowest-ranked symbols (never removing the file's top symbol yet).
-        let mut top_sym_per_file: Vec<Option<usize>> = states
-            .iter()
-            .map(|st| {
-                st.syms
-                    .iter()
-                    .enumerate()
-                    .max_by(|a, b| a.1 .0.score.total_cmp(&b.1 .0.score))
-                    .map(|(i, _)| i)
-            })
-            .collect();
-
-        // Batch drops slightly when far over budget to keep pruning O(log N) / sub-ms.
-        let mut cursor = 0usize;
-        while current.estimated_tokens > budget && cursor < drop_candidates.len() {
-            let excess_chars = (current.estimated_tokens - budget) * 4;
-            let batch = if excess_chars > 2000 {
-                (excess_chars / 120).max(1)
-            } else {
-                1
-            };
-            let mut dropped_any = false;
-            let mut count = 0usize;
-            while cursor < drop_candidates.len() && count < batch {
-                let (fi, si, _, _) = drop_candidates[cursor];
-                cursor += 1;
-                if top_sym_per_file[fi] == Some(si) {
-                    continue;
-                }
-                if states[fi].syms[si].1 {
-                    states[fi].syms[si].1 = false;
-                    dropped_any = true;
-                    count += 1;
-                }
-            }
-            if !dropped_any {
-                break;
-            }
-            current = build(&states, file_limit);
-        }
-
-        // Also clear remaining top symbols from lowest-ranked files if still over budget.
-        for fi in (0..states.len()).rev() {
-            if current.estimated_tokens <= budget {
-                break;
-            }
-            if let Some(top_si) = top_sym_per_file[fi].take() {
-                if states[fi].syms[top_si].1 {
-                    states[fi].syms[top_si].1 = false;
-                    current = build(&states, file_limit);
-                }
-            }
-        }
-
-        // Phase B: drop lowest-ranked files from the end.
-        while current.estimated_tokens > budget && file_limit > 0 {
-            file_limit -= 1;
-            current = build(&states, file_limit);
-        }
+    while current.estimated_tokens > budget && file_limit > 0 {
+        file_limit -= 1;
+        current = build(&states, file_limit);
     }
 
-    // Final exact token estimate after formatting.
     let rendered = current.render_text();
     current.estimated_tokens = estimate_tokens(&rendered);
     Ok(current)
