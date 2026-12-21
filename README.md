@@ -17,11 +17,16 @@ A fast, local, single-binary Rust CLI (and thin stdio MCP wrapper) that indexes 
 
 The grammar registry (`src/lang/mod.rs`) is trait-based so new languages register in one line.
 
-## Build
+## Build & Install
 ```bash
 cargo build --release
 # binary: target/release/code-map
+
+# Or install into PATH (~/.cargo/bin/code-map)
+cargo install --path .
 ```
+
+The library crate also exposes a pure, filesystem-free indexing core (`code_map::core`) accepting in-memory `(path, bytes)` payloads and commit records for push/container-based edge indexing.
 
 ## CLI Usage
 ```bash
@@ -67,6 +72,41 @@ Exposes `map_repo`, `trace_symbol`, and `read_slice`.
   ./scripts/scout-exec.zsh "Add SQLite STRICT support verification"
   SCOUT_CMD='codex exec --sandbox read-only -' EXEC_CMD='codex exec -' ./scripts/scout-exec.zsh "Refactor edge resolver"
   ```
+
+## Benchmarks
+
+All latency numbers measure **end-to-end cold CLI execution** of the `--release` binary (process start, lazy sync check, SQLite query, and formatted output)—not in-process timings and no background daemon.
+
+> Test environment: macOS (`Apple M2`), `code-map v0.1.0` (`--release`).
+
+### 1. Token Savings & Ground-Truth Recall (Reproducible)
+
+Measured across 3 real navigation tasks on this repository using `python3 bench/token_savings.py`, comparing baseline search (`rg` / `git grep` + full-file reads) against `code-map` (`map` + `trace` + `read`):
+
+| Metric | Baseline (`grep` + full reads) | `code-map` | Result |
+|---|---:|---:|---|
+| **Total tokens (3 tasks)** | 61,808 | 4,800 | **92.2% fewer tokens** |
+| **Ground-truth recall** | 15 / 15 (100%) | 14 / 15 (93.3%) | `MAX_FILES_PER_COMMIT` omitted under tight 800-token map budget |
+| **Cold CLI `map` latency** | — | 7.2–26.9 ms | `7.2–7.4 ms` steady-state |
+| **Cold CLI `trace` latency** | — | 6.6–15.2 ms | `6.6–8.2 ms` steady-state |
+
+Reproduce locally:
+```sh
+cargo build --release
+python3 bench/token_savings.py
+```
+
+### 2. Real-World App Scalability
+
+Measured on an anonymized production Nuxt 4 + Vue + TypeScript + SQLite repository (**1,342 files, 203K LOC, 6,069 symbols, 93,721 edges**):
+
+| Metric | Result |
+|---|---|
+| **Full initial index + `map`** | `4.0 s` |
+| **Cold CLI `map` (lazy sync + PageRank + budget pack)** | `26.0 ms` |
+| **Cold CLI `trace` (lazy sync + callers/callees/co-changes)** | `22.2 ms` |
+| **Local / `@/` / `~/` TS & Vue import resolution** | ~100% via `tsconfig.json` `references` (only 3 non-code `.css`/`.svg`/`.json` assets unresolved) |
+| **80-file incremental sync (5 edited files)** | `7.1 ms` |
 
 ## Verification & Benchmark
 ```bash
