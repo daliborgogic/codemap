@@ -252,7 +252,7 @@ export function handleRequest(id: string): number {
     assert!(vue_sl.content.as_deref().unwrap().starts_with(" 8 | export function greetWidget()"));
 
     // Checklist #11: UTF-8 multibyte safety in clamp_to_budget (Serbian diacritics + em-dash)
-    let multibyte = "čćšđž ČĆŠĐŽ — indeksiranje koda sa strogim budžetom\n".repeat(20);
+    let multibyte = "čćšđž ČĆŠĐŽ — multibyte UTF-8 indexing with strict token budget\n".repeat(20);
     let clamped = code_map::tools::budget::clamp_to_budget(multibyte, 25);
     assert!(estimate_tokens(&clamped) <= 25);
     let clamped_tiny = code_map::tools::budget::clamp_to_budget("čćšđž—test".repeat(10), 3);
