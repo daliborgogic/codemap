@@ -14,6 +14,8 @@ pub fn write_file(root: &Path, rel: &str, content: &str) {
 
 pub fn git(root: &Path, args: &[&str]) -> String {
     let out = Command::new("git")
+        .arg("-c")
+        .arg("commit.gpgsign=false")
         .arg("-C")
         .arg(root)
         .args(args)
