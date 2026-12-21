@@ -1,11 +1,6 @@
 /// Deterministic token estimator (~4 characters per token, rounded up).
 pub fn estimate_tokens(text: &str) -> usize {
-    let chars = text.chars().count();
-    if chars == 0 {
-        0
-    } else {
-        (chars + 3) / 4
-    }
+    text.chars().count().div_ceil(4)
 }
 
 /// Hard-caps a string to stay within `budget_tokens` using ~4 chars/token.

@@ -42,11 +42,13 @@ impl LanguageExtractor for VueHtmlExtractor {
                 )?;
                 continue;
             }
-            if is_vue && node.kind() == "element" {
-                if tag_name(node, source).as_deref() == Some("template") && node.parent().is_some_and(|p| p.kind() == "document") {
-                    template_roots.push(node);
-                    continue;
-                }
+            if is_vue
+                && node.kind() == "element"
+                && tag_name(node, source).as_deref() == Some("template")
+                && node.parent().is_some_and(|p| p.kind() == "document")
+            {
+                template_roots.push(node);
+                continue;
             }
             let mut c = node.walk();
             for ch in node.children(&mut c) {

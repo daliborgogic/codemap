@@ -17,12 +17,15 @@ A fast, local, single-binary Rust CLI (and thin stdio MCP wrapper) that indexes 
 
 The grammar registry (`src/lang/mod.rs`) is trait-based so new languages register in one line.
 
+> **AST boundaries (v0.1):** `code-map` performs syntax-level Tree-sitter resolution, not full type checking. Relative/alias imports and same-file or explicitly imported calls are resolved deterministically; untyped/dynamic method calls (e.g. `obj.save()`) and external framework auto-imports are intentionally left `[unresolved]` rather than guessed.
+
 ## Build & Install
 ```bash
-cargo build --release
-# binary: target/release/code-map
+# Install directly from GitHub
+cargo install --git https://github.com/daliborgogic/codemap
 
-# Or install into PATH (~/.cargo/bin/code-map)
+# Or build & install from a local clone
+cargo build --release
 cargo install --path .
 ```
 

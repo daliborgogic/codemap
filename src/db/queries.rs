@@ -257,8 +257,7 @@ pub fn load_symbols_for_files(conn: &Connection, file_ids: &[i64]) -> Result<Vec
     if file_ids.is_empty() {
         return Ok(Vec::new());
     }
-    let placeholders = std::iter::repeat("?")
-        .take(file_ids.len())
+    let placeholders = std::iter::repeat_n("?", file_ids.len())
         .collect::<Vec<_>>()
         .join(",");
     let sql = format!(

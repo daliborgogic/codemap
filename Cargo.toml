@@ -2,7 +2,13 @@
 name = "code-map"
 version = "0.1.0"
 edition = "2021"
+rust-version = "1.82"
 description = "Local code indexing, dependency mapping, and token-budgeted slice reader backed by SQLite + Tree-sitter"
+license = "MIT"
+repository = "https://github.com/daliborgogic/codemap"
+readme = "README.md"
+keywords = ["cli", "mcp", "sqlite", "tree-sitter", "code-search"]
+categories = ["command-line-utilities", "development-tools"]
 
 [lib]
 name = "code_map"

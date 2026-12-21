@@ -414,9 +414,7 @@ fn extract_imports_header(
     }
 
     let joined = lines.join("\n");
-    if explicit {
-        Some(joined)
-    } else if lines.len() <= 8 && joined.chars().count() <= 400 {
+    if explicit || (lines.len() <= 8 && joined.chars().count() <= 400) {
         Some(joined)
     } else {
         None
