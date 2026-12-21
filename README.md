@@ -96,7 +96,28 @@ cargo build --release
 python3 bench/token_savings.py
 ```
 
-### 2. Real-World App Scalability
+### 2. Reproducible Public Repo Scalability (`vuejs/core`)
+
+Measured with `python3 bench/scale_bench.py` using a temporary SQLite DB (prints aggregate counts only, no file paths or symbol names):
+
+| Metric | `vuejs/core` @ `ea9e52c` |
+|---|---|
+| **Indexed files / LOC** | 565 files / 178,731 LOC (`typescript: 529`, `vue_html: 36`) |
+| **Symbols / Edges** | 2,688 symbols / 70,966 edges (27,129 resolved — 38.2%) |
+| **Import resolution** | **5,780 / 6,233 (92.7%)** (`86` unresolved local/alias) |
+| **Call resolution** | **21,332 / 64,693 (33.0%)** |
+| **Full initial index + `map`** | `1,194.5 ms` |
+| **Cold CLI `map` (median of 5)** | **`15.0 ms`** (14.7–16.0 ms) |
+| **Cold CLI `trace` (median of 5)** | **`15.9 ms`** (14.9–16.1 ms) |
+
+Reproduce on any repository:
+```sh
+git clone --depth 1 https://github.com/vuejs/core.git /tmp/vue-core
+python3 bench/scale_bench.py /tmp/vue-core --label "vuejs/core"
+rm -rf /tmp/vue-core
+```
+
+### 3. Production App Scalability (Anonymized)
 
 Measured on an anonymized production Nuxt 4 + Vue + TypeScript + SQLite repository (**1,342 files, 203K LOC, 6,069 symbols, 93,721 edges**):
 
@@ -112,4 +133,5 @@ Measured on an anonymized production Nuxt 4 + Vue + TypeScript + SQLite reposito
 ```bash
 cargo test --release
 python3 bench/token_savings.py
+python3 bench/scale_bench.py /path/to/repo
 ```
