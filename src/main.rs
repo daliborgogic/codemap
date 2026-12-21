@@ -3,6 +3,7 @@ use clap::{Parser, Subcommand};
 use code_map::db::open_db;
 use code_map::index::sync::sync_repo;
 use code_map::lang::GrammarRegistry;
+use code_map::mcp::run_stdio_server;
 use code_map::tools::map_repo::{run_map_repo, MapRepoOptions, DEFAULT_MAP_BUDGET};
 use code_map::tools::read_slice::{run_read_slice, ReadSliceOptions, DEFAULT_CONTEXT_LINES, DEFAULT_MAX_SLICE_LINES};
 use code_map::tools::trace_symbol::{run_trace_symbol, TraceSymbolOptions, DEFAULT_TRACE_BUDGET};
@@ -92,6 +93,9 @@ enum Commands {
         #[arg(long, default_value_t = DEFAULT_MAX_SLICE_LINES)]
         max_lines: usize,
     },
+
+    /// Run a thin JSON-RPC 2.0 MCP server over stdio
+    Mcp,
 }
 
 fn parse_line_range(raw: &str) -> Result<(usize, usize)> {
@@ -117,6 +121,11 @@ fn main() -> Result<()> {
     let cli = Cli::parse();
     let root = cli.root.canonicalize().unwrap_or(cli.root);
     let db_path = cli.db.unwrap_or_else(|| root.join(".code-map.db"));
+
+    if matches!(cli.command, Commands::Mcp) {
+        return run_stdio_server(&root, &db_path);
+    }
+
     let mut conn = open_db(&db_path)?;
     let registry = GrammarRegistry::new();
 
@@ -195,6 +204,7 @@ fn main() -> Result<()> {
                 print!("{}", res.render_text());
             }
         }
+        Commands::Mcp => unreachable!(),
     }
 
     Ok(())
