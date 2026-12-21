@@ -60,6 +60,14 @@ Exposes `map_repo`, `trace_symbol`, and `read_slice`.
 - [`AGENTS.md`](AGENTS.md) — concise workflow rules for coding agents (both standalone and Executor Mode with a Context Pack).
 - [`prompts/scout.md`](prompts/scout.md) — read-only Scout sub-agent prompt producing a standardized 2,000–3,500 token Context Pack (`Scope & Entry Points`, `Target Slices`, `Contracts, Types & Callers`, `Hidden Coupling & Verification`, `Open Risks & Unknowns`, `Discarded Paths`).
 
+## Scripts
+- [`scripts/verify_review.zsh`](scripts/verify_review.zsh) — macOS end-to-end verification script (release build, `.git/info/exclude`, WAL/FTS5 parity, FTS5 sanitization, cold-start latencies, MCP stdio JSON-RPC, `cargo test`).
+- [`scripts/scout-exec.zsh`](scripts/scout-exec.zsh) — runs a read-only Scout into `<gitdir>/scout-pack.md`, verifies `git status` is untouched, checks token budget and required sections, then gates handoff to the Executor (`[Enter]` run, `[v]` edit, `[c]` `pbcopy`, `[q]` abort). Override tools via `SCOUT_CMD` / `EXEC_CMD` / `SCOUT_PROMPT`:
+  ```zsh
+  ./scripts/scout-exec.zsh "Add SQLite STRICT support verification"
+  SCOUT_CMD='codex exec --sandbox read-only -' EXEC_CMD='codex exec -' ./scripts/scout-exec.zsh "Refactor edge resolver"
+  ```
+
 ## Verification & Benchmark
 ```bash
 cargo test --release
