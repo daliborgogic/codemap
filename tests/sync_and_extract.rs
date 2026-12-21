@@ -138,6 +138,17 @@ CREATE VIRTUAL TABLE users_fts USING fts5(
 
 CREATE INDEX idx_sessions_user ON sessions(user_id);
 
+CREATE TABLE kv_strict (
+    k TEXT PRIMARY KEY,
+    v TEXT NOT NULL
+) STRICT;
+
+CREATE TABLE tag_map (
+    item_id INTEGER NOT NULL,
+    tag TEXT NOT NULL,
+    PRIMARY KEY (item_id, tag)
+) WITHOUT ROWID;
+
 CREATE TRIGGER trg_users_delete AFTER DELETE ON users
 BEGIN
     DELETE FROM sessions WHERE user_id = OLD.id;
@@ -260,6 +271,8 @@ END;
     assert!(sql_syms.iter().any(|(n, k, s)| n == "users" && k == "table" && s.contains("email")));
     assert!(sql_syms.iter().any(|(n, k, _)| n == "sessions" && k == "table"));
     assert!(sql_syms.iter().any(|(n, k, s)| n == "users_fts" && k == "virtual_table" && s.contains("fts5")));
+    assert!(sql_syms.iter().any(|(n, k, _)| n == "kv_strict" && k == "table"));
+    assert!(sql_syms.iter().any(|(n, k, _)| n == "tag_map" && k == "table"));
     assert!(sql_syms.iter().any(|(n, k, _)| n == "idx_sessions_user" && k == "index"));
     assert!(sql_syms.iter().any(|(n, k, _)| n == "trg_users_delete" && k == "trigger"));
 }
