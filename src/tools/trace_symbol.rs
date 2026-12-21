@@ -1,12 +1,11 @@
 use crate::db::queries::{top_co_changes, CoChangeRow};
-use crate::graph::ranking::rank_files_and_symbols;
 use crate::index::sync::sync_repo;
 use crate::lang::GrammarRegistry;
 use crate::tools::budget::{clamp_to_budget, estimate_tokens};
 use anyhow::{bail, Result};
 use rusqlite::{params, Connection};
 use serde::Serialize;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::path::Path;
 
 pub const DEFAULT_TRACE_BUDGET: usize = 1200;
@@ -180,12 +179,6 @@ pub fn run_trace_symbol(
     // Parse optional `path:symbol` syntax (avoid splitting Rust `::` module paths).
     let (path_filter, sym_name) = parse_target(raw_query);
 
-    let ranked = rank_files_and_symbols(conn, &[])?;
-    let mut file_scores: HashMap<i64, f64> = HashMap::new();
-    for rf in &ranked.files {
-        file_scores.insert(rf.file.id, rf.score);
-    }
-
     let mut stmt = conn.prepare(
         "SELECT s.id, s.file_id, f.path, s.name, s.kind, s.signature, s.start_line, s.end_line, s.is_exported
          FROM symbols s
@@ -207,7 +200,7 @@ pub fn run_trace_symbol(
                     end_line: r.get::<_, i64>(7)? as usize,
                     is_exported: r.get::<_, i64>(8)? != 0,
                 },
-                file_score: *file_scores.get(&file_id).unwrap_or(&0.0),
+                file_score: 0.0,
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -218,6 +211,18 @@ pub fn run_trace_symbol(
             let fp = c.def.file.to_lowercase();
             fp == pf_norm || fp.ends_with(&pf_norm) || fp.contains(&pf_norm)
         });
+    }
+
+    // Only compute cheap incoming-edge tie-breaker when disambiguating multiple candidates
+    // (avoids running full-repo PageRank on every single `trace` call!).
+    if candidates.len() > 1 {
+        let mut in_deg = conn.prepare_cached(
+            "SELECT COUNT(*) FROM edges WHERE target_file_id = ?1",
+        )?;
+        for c in &mut candidates {
+            let deg: i64 = in_deg.query_row(params![c.file_id], |r| r.get(0))?;
+            c.file_score = deg as f64;
+        }
     }
 
     if candidates.is_empty() {
@@ -257,20 +262,10 @@ pub fn run_trace_symbol(
     let primary = candidates.remove(0);
     let other_matches: Vec<SymbolDef> = candidates.into_iter().take(5).map(|c| c.def).collect();
 
-    // Load lowercase repository symbol names ONCE so unresolved callee filtering is O(1) instead
-    // of executing a correlated EXISTS(LOWER(name)...) subquery per edge.
-    let mut known_symbols: HashSet<String> = HashSet::new();
-    {
-        let mut s = conn.prepare("SELECT DISTINCT LOWER(name) FROM symbols")?;
-        for r in s.query_map([], |row| row.get::<_, String>(0))? {
-            known_symbols.insert(r?);
-        }
-    }
-
     // Depth 1: callers pointing to (primary.file_id, primary.def.name)
     let mut callers = query_callers(conn, primary.file_id, &primary.def.name, 1)?;
     let mut imported_by = query_imported_by(conn, primary.file_id, 1)?;
-    let mut callees = query_callees(conn, primary.sym_id, 1, &known_symbols)?;
+    let mut callees = query_callees(conn, primary.sym_id, 1)?;
     let mut imports = query_imports(conn, primary.file_id, 1)?;
 
     // Depth 2 expansion (cycle-safe)
@@ -321,7 +316,7 @@ pub fn run_trace_symbol(
             .collect();
         for (tfile, tname) in d1_callee_targets {
             if let Ok(Some(tsym_id)) = find_symbol_id(conn, &tfile, &tname) {
-                for e in query_callees(conn, tsym_id, 2, &known_symbols)? {
+                for e in query_callees(conn, tsym_id, 2)? {
                     if seen_callees.insert((e.file.clone(), e.target.clone())) {
                         callees.push(e);
                     }
@@ -581,7 +576,6 @@ fn query_callees(
     conn: &Connection,
     source_sym_id: i64,
     depth: u8,
-    known_symbols: &HashSet<String>,
 ) -> Result<Vec<TraceEdge>> {
     let mut stmt = conn.prepare(
         "SELECT COALESCE(tf.path, ''), e.target_name, e.kind, e.target_file_id IS NOT NULL
@@ -591,6 +585,8 @@ fn query_callees(
            AND e.kind IN ('calls', 'extends', 'implements', 'references')
          ORDER BY (e.target_file_id IS NOT NULL) DESC, COALESCE(tf.path, '') ASC, e.target_name ASC",
     )?;
+    let mut sym_exists =
+        conn.prepare_cached("SELECT EXISTS(SELECT 1 FROM symbols WHERE LOWER(name) = ?1)")?;
     let mut seen = HashSet::new();
     let mut out = Vec::new();
     let mut unresolved_count = 0usize;
@@ -612,11 +608,16 @@ fn query_callees(
     for row in rows {
         let e = row?;
         if !e.resolved {
+            if unresolved_count >= MAX_UNRESOLVED_CALLEES {
+                continue;
+            }
             let lower = e.target.to_lowercase();
-            if !known_symbols.contains(&lower)
-                || GENERIC_CALLEE_STOPLIST.contains(&lower.as_str())
-                || unresolved_count >= MAX_UNRESOLVED_CALLEES
-            {
+            if GENERIC_CALLEE_STOPLIST.contains(&lower.as_str()) {
+                continue;
+            }
+            // Uses `idx_symbols_lower_name` index — microsecond lookup per unique candidate.
+            let exists: i64 = sym_exists.query_row(params![lower], |r| r.get(0))?;
+            if exists == 0 {
                 continue;
             }
         }

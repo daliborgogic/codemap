@@ -401,3 +401,79 @@ mod tests {
         .unwrap();
     assert_eq!(inline_mod_edge, 0, "inline mod blocks must not be registered in use_map/imports");
 }
+
+#[test]
+fn resolves_nuxt_solution_tsconfig_references_relative_to_referenced_dir() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+
+    // Solution-style root tsconfig.json with no compilerOptions, only references.
+    write_file(
+        root,
+        "tsconfig.json",
+        r#"{
+  // Nuxt 4 style solution config
+  "files": [],
+  "references": [
+    { "path": "./.nuxt/tsconfig.app.json" }
+  ]
+}
+"#,
+    );
+    write_file(
+        root,
+        ".nuxt/tsconfig.app.json",
+        r#"{
+  "compilerOptions": {
+    "paths": {
+      "vue": ["../node_modules/vue"],
+      "~": ["../app"],
+      "~/*": ["../app/*"],
+      "@/*": ["../app/*"]
+    }
+  }
+}
+"#,
+    );
+    write_file(root, "app/composables/useAuth.ts", "export function useAuth() { return true; }\n");
+    write_file(root, "app/components/Badge.vue", "<script setup lang=\"ts\">\nexport const label = 'ok';\n</script>\n");
+    write_file(
+        root,
+        "app/app.vue",
+        r#"<template><Badge /></template>
+<script setup lang="ts">
+import { useAuth } from '@/composables/useAuth';
+import Badge from '~/components/Badge.vue';
+const ok = useAuth();
+</script>
+"#,
+    );
+
+    let mut conn = open_db(&root.join(".code-map.db")).unwrap();
+    let reg = GrammarRegistry::new();
+    sync_repo(&mut conn, root, &reg).unwrap();
+
+    let auth_target: Option<String> = conn
+        .query_row(
+            "SELECT tf.path FROM edges e
+             JOIN files sf ON sf.id = e.source_file_id
+             LEFT JOIN files tf ON tf.id = e.target_file_id
+             WHERE sf.path = 'app/app.vue' AND e.kind = 'imports' AND e.target_name = 'useAuth'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(auth_target.as_deref(), Some("app/composables/useAuth.ts"));
+
+    let badge_target: Option<String> = conn
+        .query_row(
+            "SELECT tf.path FROM edges e
+             JOIN files sf ON sf.id = e.source_file_id
+             LEFT JOIN files tf ON tf.id = e.target_file_id
+             WHERE sf.path = 'app/app.vue' AND e.kind = 'imports' AND e.target_module = '~/components/Badge.vue'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(badge_target.as_deref(), Some("app/components/Badge.vue"));
+}

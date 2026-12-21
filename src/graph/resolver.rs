@@ -1,6 +1,6 @@
 use anyhow::Result;
 use rusqlite::{params, Transaction};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
@@ -15,11 +15,19 @@ const INDEX_FILES: &[&str] = &[
     "index.vue",
 ];
 
+#[derive(Debug, Clone)]
+struct TsPathRule {
+    prefix: String,
+    suffix: String,
+    has_star: bool,
+    /// Already anchored relative to repo root.
+    targets: Vec<String>,
+}
+
 #[derive(Debug, Default)]
 struct TsConfig {
     base_url: Option<String>,
-    /// `(prefix_before_star, suffix_after_star, targets)`
-    paths: Vec<(String, String, Vec<String>)>,
+    paths: Vec<TsPathRule>,
 }
 
 /// Re-resolves all cross-file edges with a non-null `target_module` (plus SQL
@@ -170,18 +178,30 @@ fn resolve_ts_module(
         return probe_ts_candidates(&candidate, path_to_id);
     }
 
-    // 2. tsconfig.json `paths` aliases (e.g. `@/*` -> `["src/*"]`)
-    for (prefix, suffix, targets) in &tsconfig.paths {
-        if let Some(rest) = spec.strip_prefix(prefix.as_str()) {
-            if let Some(middle) = rest.strip_suffix(suffix.as_str()) {
-                for target_pat in targets {
-                    let expanded = target_pat.replace('*', middle);
-                    let base = tsconfig.base_url.as_deref().unwrap_or("");
-                    let candidate = normalize_posix_join(base, &expanded);
-                    if let Some(id) = probe_ts_candidates(&candidate, path_to_id) {
-                        return Some(id);
-                    }
-                }
+    // 2. tsconfig.json `paths` aliases (already anchored to repo root, sorted most-specific first)
+    for rule in &tsconfig.paths {
+        let middle = if rule.has_star {
+            match spec
+                .strip_prefix(rule.prefix.as_str())
+                .and_then(|rest| rest.strip_suffix(rule.suffix.as_str()))
+            {
+                Some(m) => m,
+                None => continue,
+            }
+        } else if spec == rule.prefix {
+            ""
+        } else {
+            continue;
+        };
+        for target_pat in &rule.targets {
+            let expanded = if rule.has_star {
+                target_pat.replace('*', middle)
+            } else {
+                target_pat.clone()
+            };
+            let candidate = normalize_posix_path(&expanded);
+            if let Some(id) = probe_ts_candidates(&candidate, path_to_id) {
+                return Some(id);
             }
         }
     }
@@ -412,22 +432,88 @@ fn normalize_posix_path(input: &str) -> String {
 
 fn load_tsconfig(root: &Path) -> TsConfig {
     let mut cfg = TsConfig::default();
+    let mut visited = HashSet::new();
     for name in ["tsconfig.json", "tsconfig.app.json", "jsconfig.json"] {
         let path = root.join(name);
         if path.is_file() {
-            merge_tsconfig_file(&path, root, &mut cfg, 0);
+            merge_tsconfig_file(&path, root, &mut cfg, &mut visited, 0);
             if !cfg.paths.is_empty() || cfg.base_url.is_some() {
                 break;
             }
         }
     }
+
+    // Fallback for Nuxt projects where `.nuxt/` hasn't been generated yet.
+    let has_nuxt = ["nuxt.config.ts", "nuxt.config.js", "nuxt.config.mjs"]
+        .iter()
+        .any(|f| root.join(f).is_file());
+    if has_nuxt && !cfg.paths.iter().any(|r| r.prefix == "@/" || r.prefix == "~/") {
+        for prefix in ["@/", "~/"] {
+            cfg.paths.push(TsPathRule {
+                prefix: prefix.to_string(),
+                suffix: String::new(),
+                has_star: true,
+                targets: vec!["app/*".to_string(), "src/*".to_string(), "*".to_string()],
+            });
+        }
+        for prefix in ["@@/", "~~/"] {
+            cfg.paths.push(TsPathRule {
+                prefix: prefix.to_string(),
+                suffix: String::new(),
+                has_star: true,
+                targets: vec!["*".to_string()],
+            });
+        }
+    }
+
+    // Deterministic priority: exact matches before wildcards, longer prefix first.
+    cfg.paths.sort_by(|a, b| {
+        a.has_star
+            .cmp(&b.has_star)
+            .then_with(|| b.prefix.len().cmp(&a.prefix.len()))
+            .then_with(|| a.prefix.cmp(&b.prefix))
+    });
     cfg
 }
 
-fn merge_tsconfig_file(path: &Path, root: &Path, cfg: &mut TsConfig, depth: usize) {
-    if depth > 4 {
+fn resolve_tsconfig_ref(base_dir: &Path, raw_ref: &str) -> Option<PathBuf> {
+    if !raw_ref.starts_with('.') {
+        return None;
+    }
+    let candidate = base_dir.join(raw_ref);
+    if candidate.is_file() {
+        return Some(candidate);
+    }
+    if candidate.is_dir() {
+        let nested = candidate.join("tsconfig.json");
+        if nested.is_file() {
+            return Some(nested);
+        }
+    }
+    if candidate.extension().is_none() {
+        let with_json = PathBuf::from(format!("{}.json", candidate.display()));
+        if with_json.is_file() {
+            return Some(with_json);
+        }
+    }
+    None
+}
+
+fn merge_tsconfig_file(
+    path: &Path,
+    root: &Path,
+    cfg: &mut TsConfig,
+    visited: &mut HashSet<PathBuf>,
+    depth: usize,
+) {
+    if depth > 5 {
         return;
     }
+    let canon = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    if !visited.insert(canon) {
+        return;
+    }
+
     let Ok(raw) = fs::read_to_string(path) else {
         return;
     };
@@ -436,16 +522,30 @@ fn merge_tsconfig_file(path: &Path, root: &Path, cfg: &mut TsConfig, depth: usiz
         return;
     };
 
-    // Follow single relative `extends` string if present.
-    if let Some(ext) = val.get("extends").and_then(|v| v.as_str()) {
-        if ext.starts_with('.') {
-            let parent_dir = path.parent().unwrap_or(root);
-            let mut ext_path = parent_dir.join(ext);
-            if !ext_path.exists() && ext_path.extension().is_none() {
-                ext_path = PathBuf::from(format!("{}.json", ext_path.display()));
+    let parent_dir = path.parent().unwrap_or(root);
+
+    // Follow `extends` (string or TS 5.0+ array of strings).
+    if let Some(ext_val) = val.get("extends") {
+        let ext_list: Vec<&str> = match ext_val {
+            serde_json::Value::String(s) => vec![s.as_str()],
+            serde_json::Value::Array(arr) => arr.iter().filter_map(|v| v.as_str()).collect(),
+            _ => Vec::new(),
+        };
+        for ext in ext_list {
+            if let Some(ext_path) = resolve_tsconfig_ref(parent_dir, ext) {
+                merge_tsconfig_file(&ext_path, root, cfg, visited, depth + 1);
             }
-            if ext_path.is_file() {
-                merge_tsconfig_file(&ext_path, root, cfg, depth + 1);
+        }
+    }
+
+    // Follow solution-style `references` (e.g. Nuxt 4 `.nuxt/tsconfig.app.json`, Vite, monorepos)
+    // BEFORE checking `compilerOptions` since root solution configs omit `compilerOptions`.
+    if let Some(refs) = val.get("references").and_then(|v| v.as_array()) {
+        for r in refs {
+            if let Some(ref_str) = r.get("path").and_then(|v| v.as_str()) {
+                if let Some(ref_path) = resolve_tsconfig_ref(parent_dir, ref_str) {
+                    merge_tsconfig_file(&ref_path, root, cfg, visited, depth + 1);
+                }
             }
         }
     }
@@ -454,33 +554,69 @@ fn merge_tsconfig_file(path: &Path, root: &Path, cfg: &mut TsConfig, depth: usiz
         return;
     };
 
-    let config_dir_rel = path
-        .parent()
-        .and_then(|p| p.strip_prefix(root).ok())
+    let config_dir_rel = parent_dir
+        .strip_prefix(root)
+        .ok()
         .map(|p| normalize_posix_path(&p.to_string_lossy()))
         .unwrap_or_default();
 
-    if let Some(base_url) = opts.get("baseUrl").and_then(|v| v.as_str()) {
-        cfg.base_url = Some(normalize_posix_join(&config_dir_rel, base_url));
-    }
+    let local_base = match opts.get("baseUrl").and_then(|v| v.as_str()) {
+        Some(base_url) => {
+            let joined = normalize_posix_join(&config_dir_rel, base_url);
+            if cfg.base_url.is_none() {
+                cfg.base_url = Some(joined.clone());
+            }
+            joined
+        }
+        None => config_dir_rel,
+    };
 
     if let Some(paths_obj) = opts.get("paths").and_then(|v| v.as_object()) {
         for (pattern, targets_val) in paths_obj {
             let Some(arr) = targets_val.as_array() else {
                 continue;
             };
-            let targets: Vec<String> = arr
-                .iter()
-                .filter_map(|v| v.as_str().map(|s| s.to_string()))
-                .collect();
-            if targets.is_empty() {
+            // Anchor each target relative to this config's `local_base` and skip vendor/outside paths.
+            let mut anchored: Vec<String> = Vec::new();
+            for v in arr {
+                let Some(raw_target) = v.as_str() else {
+                    continue;
+                };
+                if raw_target.contains("node_modules") {
+                    continue;
+                }
+                let norm = normalize_posix_join(&local_base, raw_target);
+                if norm.is_empty() || norm.starts_with("..") {
+                    continue;
+                }
+                if !anchored.contains(&norm) {
+                    anchored.push(norm);
+                }
+            }
+            if anchored.is_empty() {
                 continue;
             }
-            if let Some((prefix, suffix)) = pattern.split_once('*') {
-                cfg.paths
-                    .push((prefix.to_string(), suffix.to_string(), targets));
+            let (prefix, suffix, has_star) = match pattern.split_once('*') {
+                Some((p, s)) => (p.to_string(), s.to_string(), true),
+                None => (pattern.to_string(), String::new(), false),
+            };
+            if let Some(existing) = cfg
+                .paths
+                .iter_mut()
+                .find(|r| r.prefix == prefix && r.suffix == suffix && r.has_star == has_star)
+            {
+                for t in anchored {
+                    if !existing.targets.contains(&t) {
+                        existing.targets.push(t);
+                    }
+                }
             } else {
-                cfg.paths.push((pattern.to_string(), String::new(), targets));
+                cfg.paths.push(TsPathRule {
+                    prefix,
+                    suffix,
+                    has_star,
+                    targets: anchored,
+                });
             }
         }
     }

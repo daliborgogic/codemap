@@ -218,6 +218,73 @@ pub fn load_all_edges(conn: &Connection) -> Result<Vec<EdgeRow>> {
     Ok(rows)
 }
 
+/// Aggregated resolved file-to-file edges for fast PageRank on large repositories
+/// (skips tens of thousands of unresolved external/dynamic calls directly in SQLite).
+pub fn load_resolved_file_edges(conn: &Connection) -> Result<Vec<(i64, i64, String, i64)>> {
+    let mut stmt = conn.prepare(
+        "SELECT source_file_id, target_file_id, kind, COUNT(*)
+         FROM edges
+         WHERE target_file_id IS NOT NULL AND source_file_id != target_file_id
+         GROUP BY source_file_id, target_file_id, kind",
+    )?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+
+pub fn count_total_symbols(conn: &Connection) -> Result<usize> {
+    let count: i64 = conn.query_row("SELECT COUNT(*) FROM symbols", [], |r| r.get(0))?;
+    Ok(count.max(0) as usize)
+}
+
+pub fn load_exported_counts_by_file(conn: &Connection) -> Result<std::collections::HashMap<i64, usize>> {
+    let mut stmt = conn.prepare(
+        "SELECT file_id, COUNT(*) FROM symbols WHERE is_exported != 0 GROUP BY file_id",
+    )?;
+    let mut map = std::collections::HashMap::new();
+    let rows = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)))?;
+    for row in rows {
+        let (fid, cnt) = row?;
+        map.insert(fid, cnt.max(0) as usize);
+    }
+    Ok(map)
+}
+
+pub fn load_symbols_for_files(conn: &Connection, file_ids: &[i64]) -> Result<Vec<SymbolRow>> {
+    if file_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let placeholders = std::iter::repeat("?")
+        .take(file_ids.len())
+        .collect::<Vec<_>>()
+        .join(",");
+    let sql = format!(
+        "SELECT id, file_id, name, kind, signature, start_line, end_line, parent_symbol_id, is_exported
+         FROM symbols WHERE file_id IN ({placeholders})
+         ORDER BY file_id ASC, start_line ASC, id ASC"
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt
+        .query_map(rusqlite::params_from_iter(file_ids.iter()), |row| {
+            Ok(SymbolRow {
+                id: row.get(0)?,
+                file_id: row.get(1)?,
+                name: row.get(2)?,
+                kind: row.get(3)?,
+                signature: row.get(4)?,
+                start_line: row.get::<_, i64>(5)? as usize,
+                end_line: row.get::<_, i64>(6)? as usize,
+                parent_symbol_id: row.get(7)?,
+                is_exported: row.get::<_, i64>(8)? != 0,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+
 pub fn search_fts(conn: &Connection, raw_query: &str, limit: usize) -> Result<Vec<FtsHit>> {
     let Some(match_expr) = build_safe_fts_query(raw_query) else {
         return Ok(Vec::new());

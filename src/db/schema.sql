@@ -28,6 +28,7 @@ CREATE TABLE IF NOT EXISTS symbols (
 
 CREATE INDEX IF NOT EXISTS idx_symbols_file_id ON symbols(file_id);
 CREATE INDEX IF NOT EXISTS idx_symbols_name ON symbols(name);
+CREATE INDEX IF NOT EXISTS idx_symbols_lower_name ON symbols(LOWER(name));
 CREATE INDEX IF NOT EXISTS idx_symbols_parent ON symbols(parent_symbol_id);
 
 CREATE TABLE IF NOT EXISTS edges (
@@ -44,6 +45,7 @@ CREATE INDEX IF NOT EXISTS idx_edges_source_file ON edges(source_file_id);
 CREATE INDEX IF NOT EXISTS idx_edges_target_file ON edges(target_file_id);
 CREATE INDEX IF NOT EXISTS idx_edges_target_name ON edges(target_name);
 CREATE INDEX IF NOT EXISTS idx_edges_kind ON edges(kind);
+CREATE INDEX IF NOT EXISTS idx_edges_resolved_graph ON edges(source_file_id, target_file_id, kind) WHERE target_file_id IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS co_changes (
     file_a TEXT NOT NULL,

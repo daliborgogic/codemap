@@ -1,5 +1,6 @@
 use crate::db::queries::{
-    load_all_edges, load_all_files, load_all_symbols, search_fts, FileRow, SymbolRow,
+    count_total_symbols, load_all_files, load_exported_counts_by_file, load_resolved_file_edges,
+    load_symbols_for_files, search_fts, FileRow, SymbolRow,
 };
 use anyhow::Result;
 use rusqlite::Connection;
@@ -30,19 +31,29 @@ pub struct RankedRepo {
 }
 
 pub fn rank_files_and_symbols(conn: &Connection, focus: &[String]) -> Result<RankedRepo> {
-    let files = load_all_files(conn)?;
-    let symbols = load_all_symbols(conn)?;
-    let edges = load_all_edges(conn)?;
+    rank_files_and_symbols_limited(conn, focus, None)
+}
 
+/// Ranks repository files via aggregated resolved-edge PageRank + FTS5 + git co-changes,
+/// then loads full symbol rows ONLY for the top `max_files` entries (huge speedup on 1k+ file repos).
+pub fn rank_files_and_symbols_limited(
+    conn: &Connection,
+    focus: &[String],
+    max_files: Option<usize>,
+) -> Result<RankedRepo> {
+    let files = load_all_files(conn)?;
     let total_files = files.len();
-    let total_symbols = symbols.len();
+    let total_symbols = count_total_symbols(conn)?;
     if total_files == 0 {
         return Ok(RankedRepo {
             files: Vec::new(),
             total_files: 0,
-            total_symbols: 0,
+            total_symbols,
         });
     }
+
+    let edge_groups = load_resolved_file_edges(conn)?;
+    let exported_by_file = load_exported_counts_by_file(conn)?;
 
     let mut id_to_idx: HashMap<i64, usize> = HashMap::with_capacity(total_files);
     let mut path_to_idx: HashMap<String, usize> = HashMap::with_capacity(total_files);
@@ -51,22 +62,21 @@ pub fn rank_files_and_symbols(conn: &Connection, focus: &[String]) -> Result<Ran
         path_to_idx.insert(f.path.clone(), idx);
     }
 
-    // Build weighted undirected/directed graph for PageRank.
-    // Outgoing edge u -> v gives u -> v weight 1.0 (authority) and v -> u weight 0.35 (entrypoints).
+    // Build weighted graph from aggregated resolved file-to-file edges only.
     let mut adj: Vec<Vec<(usize, f64)>> = vec![Vec::new(); total_files];
-    for e in &edges {
-        if let (Some(&u), Some(tid)) = (id_to_idx.get(&e.source_file_id), e.target_file_id) {
-            if let Some(&v) = id_to_idx.get(&tid) {
-                if u != v {
-                    let w = match e.kind.as_str() {
-                        "imports" => 1.0,
-                        "calls" | "extends" | "implements" => 1.25,
-                        "references" => 0.9,
-                        _ => 0.7,
-                    };
-                    adj[u].push((v, w));
-                    adj[v].push((u, w * 0.35));
-                }
+    for (src_id, tgt_id, kind, count) in edge_groups {
+        if let (Some(&u), Some(&v)) = (id_to_idx.get(&src_id), id_to_idx.get(&tgt_id)) {
+            if u != v {
+                let base_w = match kind.as_str() {
+                    "imports" => 1.0,
+                    "calls" | "extends" | "implements" => 1.25,
+                    "references" => 0.9,
+                    _ => 0.7,
+                };
+                // Diminishing returns for repeated calls between the same file pair.
+                let w = base_w * (count as f64).ln_1p();
+                adj[u].push((v, w));
+                adj[v].push((u, w * 0.35));
             }
         }
     }
@@ -76,7 +86,6 @@ pub fn rank_files_and_symbols(conn: &Connection, focus: &[String]) -> Result<Ran
         .map(|nbrs| nbrs.iter().map(|(_, w)| *w).sum::<f64>())
         .collect();
 
-    // Clean focus terms.
     let active_focus: Vec<String> = focus
         .iter()
         .map(|s| s.trim().to_string())
@@ -165,17 +174,49 @@ pub fn rank_files_and_symbols(conn: &Connection, focus: &[String]) -> Result<Ran
         }
     }
 
-    // Group symbols per file and score them deterministically.
-    let mut syms_by_file: Vec<Vec<RankedSymbol>> = vec![Vec::new(); total_files];
-    let mut exported_counts = vec![0usize; total_files];
+    let mut ranked_files: Vec<RankedFile> = files
+        .into_iter()
+        .enumerate()
+        .map(|(idx, file)| {
+            let exp_cnt = exported_by_file.get(&file.id).copied().unwrap_or(0);
+            let density_boost = (exp_cnt as f64).ln_1p() * 0.005;
+            let direct_bonus = if matched_files.contains(&idx) {
+                (file_seed[idx] / seed_sum.max(1.0)) * 0.5
+            } else {
+                0.0
+            };
+            let score = rank[idx] + density_boost + direct_bonus;
+            RankedFile {
+                file,
+                score,
+                symbols: Vec::new(),
+                matched_focus: matched_files.contains(&idx),
+            }
+        })
+        .collect();
 
-    for sym in symbols {
-        let Some(&fidx) = id_to_idx.get(&sym.file_id) else {
+    // Deterministic sort: score DESC, path ASC.
+    ranked_files.sort_by(|a, b| {
+        b.score
+            .total_cmp(&a.score)
+            .then_with(|| a.file.path.cmp(&b.file.path))
+    });
+
+    if let Some(limit) = max_files {
+        ranked_files.truncate(limit);
+    }
+
+    // Load and score symbols ONLY for the retained files.
+    let target_ids: Vec<i64> = ranked_files.iter().map(|rf| rf.file.id).collect();
+    let mut pos_by_file_id: HashMap<i64, usize> = HashMap::with_capacity(target_ids.len());
+    for (pos, rf) in ranked_files.iter().enumerate() {
+        pos_by_file_id.insert(rf.file.id, pos);
+    }
+
+    for sym in load_symbols_for_files(conn, &target_ids)? {
+        let Some(&pos) = pos_by_file_id.get(&sym.file_id) else {
             continue;
         };
-        if sym.is_exported {
-            exported_counts[fidx] += 1;
-        }
         let direct = symbol_boost.get(&sym.id).copied().unwrap_or(0.0);
         let exported = if sym.is_exported { 2.0 } else { 0.0 };
         let top_level = if sym.parent_symbol_id.is_none() { 1.0 } else { 0.0 };
@@ -192,35 +233,8 @@ pub fn rank_files_and_symbols(conn: &Connection, focus: &[String]) -> Result<Ran
             _ => 0.5,
         };
         let score = direct * 10.0 + exported + top_level + kind_prio;
-        syms_by_file[fidx].push(RankedSymbol { symbol: sym, score });
+        ranked_files[pos].symbols.push(RankedSymbol { symbol: sym, score });
     }
-
-    let mut ranked_files: Vec<RankedFile> = files
-        .into_iter()
-        .enumerate()
-        .map(|(idx, file)| {
-            let density_boost = (exported_counts[idx] as f64).ln_1p() * 0.005;
-            let direct_bonus = if matched_files.contains(&idx) {
-                (file_seed[idx] / seed_sum.max(1.0)) * 0.5
-            } else {
-                0.0
-            };
-            let score = rank[idx] + density_boost + direct_bonus;
-            RankedFile {
-                file,
-                score,
-                symbols: std::mem::take(&mut syms_by_file[idx]),
-                matched_focus: matched_files.contains(&idx),
-            }
-        })
-        .collect();
-
-    // Deterministic sort: score DESC, path ASC.
-    ranked_files.sort_by(|a, b| {
-        b.score
-            .total_cmp(&a.score)
-            .then_with(|| a.file.path.cmp(&b.file.path))
-    });
 
     Ok(RankedRepo {
         files: ranked_files,
