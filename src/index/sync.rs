@@ -1,13 +1,16 @@
+use crate::core::{
+    compute_co_changes, extract_memory_file, normalize_input_path, sha256_hex, CommitRecord,
+    ConfigSource, FileInput,
+};
 use crate::db::ensure_git_excluded;
-use crate::db::queries::tokenize_identifier;
+use crate::db::queries::{set_meta, tokenize_identifier};
 use crate::graph::resolver;
 use crate::index::git;
 use crate::index::scanner::{read_text_if_utf8, scan_repo};
 use crate::lang::{ExtractionResult, GrammarRegistry};
 use anyhow::Result;
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
-use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -266,14 +269,168 @@ pub fn sync_repo(conn: &mut Connection, root: &Path, registry: &GrammarRegistry)
     Ok(stats)
 }
 
-fn sha256_hex(bytes: &[u8]) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(bytes);
-    let digest = hasher.finalize();
-    let mut out = String::with_capacity(64);
-    for b in digest {
-        use std::fmt::Write;
-        let _ = write!(&mut out, "{b:02x}");
+/// Applies an in-memory batch of changed `(path, bytes)`, deleted paths, and commit records
+/// directly into SQLite (single transaction) without touching the local filesystem or spawning `git`.
+/// Ideal for edge/push indexing (e.g., Cloudflare Container triggered on git push).
+pub fn sync_memory_batch(
+    conn: &mut Connection,
+    changed: &[FileInput],
+    deleted_paths: &[String],
+    commits: &[CommitRecord],
+    head_commit: Option<&str>,
+    configs: &dyn ConfigSource,
+    registry: &GrammarRegistry,
+) -> Result<SyncStats> {
+    let mut stats = SyncStats {
+        scanned: changed.len(),
+        ..Default::default()
+    };
+
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+
+    let mut parsed_files = Vec::new();
+    let mut extra_deleted: Vec<String> = Vec::new();
+
+    for input in changed {
+        let norm = normalize_input_path(&input.path);
+        match extract_memory_file(&norm, &input.bytes, registry)? {
+            Some(pf) => parsed_files.push(pf),
+            None => extra_deleted.push(norm),
+        }
     }
-    out
+
+    let mut all_deleted: Vec<String> = deleted_paths
+        .iter()
+        .map(|p| normalize_input_path(p))
+        .filter(|p| !p.is_empty())
+        .collect();
+    all_deleted.extend(extra_deleted);
+
+    let co_changes = compute_co_changes(commits);
+    let has_git = !commits.is_empty() || head_commit.is_some();
+
+    let tx = conn.transaction()?;
+
+    // Remove deleted files (and files that became binary/ignored).
+    {
+        let mut find_id = tx.prepare_cached("SELECT id FROM files WHERE path = ?1")?;
+        let mut del_fts = tx.prepare_cached("DELETE FROM symbols_fts WHERE file_id = ?1")?;
+        let mut del_file = tx.prepare_cached("DELETE FROM files WHERE id = ?1")?;
+        for rel in &all_deleted {
+            if let Some(id) = find_id.query_row([rel], |r| r.get::<_, i64>(0)).optional()? {
+                del_fts.execute(params![id])?;
+                del_file.execute(params![id])?;
+                stats.deleted += 1;
+            }
+        }
+    }
+
+    // Upsert changed files, symbols, edges, and FTS rows.
+    if !parsed_files.is_empty() {
+        let mut upsert_file = tx.prepare_cached(
+            "INSERT INTO files (path, content_hash, mtime_ms, size_bytes, language, line_count, indexed_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(path) DO UPDATE SET
+                 content_hash = excluded.content_hash,
+                 mtime_ms = excluded.mtime_ms,
+                 size_bytes = excluded.size_bytes,
+                 language = excluded.language,
+                 line_count = excluded.line_count,
+                 indexed_at = excluded.indexed_at
+             RETURNING id",
+        )?;
+        let mut clear_fts = tx.prepare_cached("DELETE FROM symbols_fts WHERE file_id = ?1")?;
+        let mut clear_edges = tx.prepare_cached("DELETE FROM edges WHERE source_file_id = ?1")?;
+        let mut clear_syms = tx.prepare_cached("DELETE FROM symbols WHERE file_id = ?1")?;
+        let mut ins_sym = tx.prepare_cached(
+            "INSERT INTO symbols (file_id, name, kind, signature, start_line, end_line, parent_symbol_id, is_exported)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        )?;
+        let mut ins_edge = tx.prepare_cached(
+            "INSERT INTO edges (source_file_id, source_symbol_id, target_name, target_module, target_file_id, kind)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        )?;
+        let mut ins_fts = tx.prepare_cached(
+            "INSERT INTO symbols_fts (file_path, symbol_name, signature, tokens, symbol_id, file_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        )?;
+
+        for pf in &parsed_files {
+            let file_id: i64 = upsert_file.query_row(
+                params![
+                    pf.path,
+                    pf.content_hash,
+                    0_i64,
+                    pf.size_bytes as i64,
+                    pf.language,
+                    pf.line_count as i64,
+                    now_ms,
+                ],
+                |r| r.get(0),
+            )?;
+            clear_fts.execute(params![file_id])?;
+            clear_edges.execute(params![file_id])?;
+            clear_syms.execute(params![file_id])?;
+
+            let mut sym_ids: Vec<i64> = Vec::with_capacity(pf.symbols.len());
+            for sym in &pf.symbols {
+                let parent_id = sym.parent_index.and_then(|pi| sym_ids.get(pi).copied());
+                ins_sym.execute(params![
+                    file_id,
+                    sym.name,
+                    sym.kind,
+                    sym.signature,
+                    sym.start_line as i64,
+                    sym.end_line as i64,
+                    parent_id,
+                    if sym.is_exported { 1_i64 } else { 0_i64 },
+                ])?;
+                let sym_id = tx.last_insert_rowid();
+                sym_ids.push(sym_id);
+
+                ins_fts.execute(params![
+                    pf.path,
+                    sym.name,
+                    sym.signature,
+                    sym.fts_tokens,
+                    sym_id,
+                    file_id,
+                ])?;
+            }
+
+            for edge in &pf.edges {
+                let src_sym_id = edge
+                    .source_symbol_index
+                    .and_then(|si| sym_ids.get(si).copied());
+                let target_file_id = if edge.same_file { Some(file_id) } else { None };
+                ins_edge.execute(params![
+                    file_id,
+                    src_sym_id,
+                    edge.target_name,
+                    edge.target_module,
+                    target_file_id,
+                    edge.kind,
+                ])?;
+            }
+            stats.indexed += 1;
+        }
+    }
+
+    if stats.indexed > 0 || stats.deleted > 0 {
+        resolver::resolve_edges_with_config(&tx, configs)?;
+    }
+
+    if !co_changes.is_empty() {
+        git::upsert_co_changes(&tx, &co_changes, false)?;
+    }
+    if let Some(head) = head_commit {
+        set_meta(&tx, "last_git_commit", head)?;
+    }
+    stats.git_updated = has_git;
+
+    tx.commit()?;
+    Ok(stats)
 }

@@ -1,3 +1,4 @@
+pub mod core;
 pub mod db;
 pub mod graph;
 pub mod index;

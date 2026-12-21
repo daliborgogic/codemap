@@ -1,14 +1,14 @@
+use crate::core::{compute_co_changes, CoChangeRecord, CommitRecord};
 use crate::db::locate_git_dir;
 use crate::db::queries::{get_meta, set_meta};
 use anyhow::Result;
-use rusqlite::{params, Connection};
-use std::collections::{BTreeSet, HashMap};
+use rusqlite::{params, Connection, Transaction};
 use std::fs;
 use std::path::Path;
 use std::process::Command;
 
 pub const MAX_COMMITS: usize = 300;
-pub const MAX_FILES_PER_COMMIT: usize = 20;
+pub use crate::core::MAX_FILES_PER_COMMIT;
 const LAST_COMMIT_META_KEY: &str = "last_git_commit";
 
 /// Fast HEAD lookup without spawning a subprocess in the common case.
@@ -112,11 +112,35 @@ fn is_ancestor(root: &Path, old_commit: &str, new_commit: &str) -> bool {
         .unwrap_or(false)
 }
 
-#[derive(Debug, Default)]
-struct PairAgg {
-    count: i64,
-    weight: f64,
-    last_commit_at: i64,
+/// Upserts pure `CoChangeRecord` entries inside an existing SQLite transaction.
+pub fn upsert_co_changes(
+    tx: &Transaction<'_>,
+    records: &[CoChangeRecord],
+    replace_all: bool,
+) -> Result<()> {
+    if replace_all {
+        tx.execute("DELETE FROM co_changes", [])?;
+    }
+    if !records.is_empty() {
+        let mut stmt = tx.prepare_cached(
+            "INSERT INTO co_changes (file_a, file_b, co_commit_count, weight, last_commit_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(file_a, file_b) DO UPDATE SET
+                 co_commit_count = co_commit_count + excluded.co_commit_count,
+                 weight = weight + excluded.weight,
+                 last_commit_at = MAX(last_commit_at, excluded.last_commit_at)",
+        )?;
+        for rec in records {
+            stmt.execute(params![
+                rec.file_a,
+                rec.file_b,
+                rec.co_commit_count,
+                rec.weight,
+                rec.last_commit_at
+            ])?;
+        }
+    }
+    Ok(())
 }
 
 /// Incrementally updates `co_changes` from the last 300 git commits.
@@ -170,73 +194,46 @@ pub fn sync_co_changes(conn: &mut Connection, root: &Path) -> Result<bool> {
     }
 
     let log_text = String::from_utf8_lossy(&out.stdout);
-    let pairs = parse_co_changes(&log_text);
+    let commits = parse_git_log_commits(&log_text);
+    let records = compute_co_changes(&commits);
 
     let tx = conn.transaction()?;
-    if incremental.is_none() {
-        tx.execute("DELETE FROM co_changes", [])?;
-    }
-
-    if !pairs.is_empty() {
-        let mut stmt = tx.prepare_cached(
-            "INSERT INTO co_changes (file_a, file_b, co_commit_count, weight, last_commit_at)
-             VALUES (?1, ?2, ?3, ?4, ?5)
-             ON CONFLICT(file_a, file_b) DO UPDATE SET
-                 co_commit_count = co_commit_count + excluded.co_commit_count,
-                 weight = weight + excluded.weight,
-                 last_commit_at = MAX(last_commit_at, excluded.last_commit_at)",
-        )?;
-        for ((file_a, file_b), agg) in pairs {
-            stmt.execute(params![file_a, file_b, agg.count, agg.weight, agg.last_commit_at])?;
-        }
-    }
-
+    upsert_co_changes(&tx, &records, incremental.is_none())?;
     set_meta(&tx, LAST_COMMIT_META_KEY, &head)?;
     tx.commit()?;
     Ok(true)
 }
 
-fn parse_co_changes(log_text: &str) -> HashMap<(String, String), PairAgg> {
-    let mut pairs: HashMap<(String, String), PairAgg> = HashMap::new();
-    let mut current_ts: i64 = 0;
-    let mut current_files: BTreeSet<String> = BTreeSet::new();
-
-    let flush = |ts: i64, files: &mut BTreeSet<String>, out: &mut HashMap<(String, String), PairAgg>| {
-        let n = files.len();
-        if (2..=MAX_FILES_PER_COMMIT).contains(&n) {
-            let weight_inc = 1.0 / (n as f64 - 1.0);
-            let sorted: Vec<String> = files.iter().cloned().collect();
-            for i in 0..sorted.len() {
-                for j in (i + 1)..sorted.len() {
-                    let key = (sorted[i].clone(), sorted[j].clone());
-                    let entry = out.entry(key).or_default();
-                    entry.count += 1;
-                    entry.weight += weight_inc;
-                    if ts > entry.last_commit_at {
-                        entry.last_commit_at = ts;
-                    }
-                }
-            }
-        }
-        files.clear();
-    };
+/// Parses `git log --format=@@@%H %ct --name-only` output into pure `CommitRecord` values.
+pub fn parse_git_log_commits(log_text: &str) -> Vec<CommitRecord> {
+    let mut commits: Vec<CommitRecord> = Vec::new();
+    let mut current: Option<CommitRecord> = None;
 
     for line in log_text.lines() {
         if let Some(header) = line.strip_prefix("@@@") {
-            flush(current_ts, &mut current_files, &mut pairs);
-            current_ts = header
+            if let Some(c) = current.take() {
+                commits.push(c);
+            }
+            let timestamp = header
                 .split_whitespace()
                 .nth(1)
                 .and_then(|s| s.parse::<i64>().ok())
                 .unwrap_or(0);
+            current = Some(CommitRecord {
+                timestamp,
+                files: Vec::new(),
+            });
         } else {
             let path = line.trim().replace('\\', "/");
             if !path.is_empty() {
-                current_files.insert(path);
+                if let Some(ref mut c) = current {
+                    c.files.push(path);
+                }
             }
         }
     }
-    flush(current_ts, &mut current_files, &mut pairs);
-
-    pairs
+    if let Some(c) = current {
+        commits.push(c);
+    }
+    commits
 }

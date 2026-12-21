@@ -180,8 +180,8 @@ pub fn rank_files_and_symbols_limited(
         .map(|(idx, file)| {
             let exp_cnt = exported_by_file.get(&file.id).copied().unwrap_or(0);
             let density_boost = (exp_cnt as f64).ln_1p() * 0.005;
-            let direct_bonus = if matched_files.contains(&idx) {
-                (file_seed[idx] / seed_sum.max(1.0)) * 0.5
+            let direct_bonus = if seed_sum > 0.0 && matched_files.contains(&idx) {
+                (file_seed[idx] / seed_sum) * 0.5
             } else {
                 0.0
             };

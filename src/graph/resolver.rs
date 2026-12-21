@@ -1,8 +1,9 @@
+use crate::core::ConfigSource;
 use anyhow::Result;
 use rusqlite::{params, Transaction};
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Component, Path};
 
 const TS_EXTS: &[&str] = &["ts", "tsx", "mts", "cts", "js", "jsx", "mjs", "cjs", "vue"];
 const INDEX_FILES: &[&str] = &[
@@ -30,16 +31,99 @@ struct TsConfig {
     paths: Vec<TsPathRule>,
 }
 
+/// Local filesystem implementation of `ConfigSource`.
+pub struct FsConfigSource<'a> {
+    root: &'a Path,
+}
+
+impl<'a> FsConfigSource<'a> {
+    pub fn new(root: &'a Path) -> Self {
+        Self { root }
+    }
+}
+
+impl ConfigSource for FsConfigSource<'_> {
+    fn read_text(&self, rel_path: &str) -> Option<String> {
+        let norm = normalize_posix_path(rel_path);
+        fs::read_to_string(self.root.join(norm)).ok()
+    }
+
+    fn exists(&self, rel_path: &str) -> bool {
+        let norm = normalize_posix_path(rel_path);
+        self.root.join(norm).is_file()
+    }
+}
+
+/// Pure, filesystem-free resolver context loaded from any `ConfigSource`.
+#[derive(Debug, Default)]
+pub struct ResolverContext {
+    tsconfig: TsConfig,
+    rust_crate: Option<(String, String)>,
+}
+
+impl ResolverContext {
+    pub fn load(configs: &dyn ConfigSource) -> Self {
+        Self {
+            tsconfig: load_tsconfig(configs),
+            rust_crate: load_rust_crate_info(configs),
+        }
+    }
+
+    /// Resolves a module specifier (`imports`, `mod::`, `crate::`, `@/*`, `~/*`, `./`, `../`)
+    /// against an arbitrary set of repository file paths (no disk or SQLite access).
+    pub fn resolve_module_path(
+        &self,
+        src_path: &str,
+        lang: &str,
+        target_module: &str,
+        known_paths: &HashSet<String>,
+    ) -> Option<String> {
+        match lang {
+            "rust" => {
+                resolve_rust_module_in_set(src_path, target_module, self.rust_crate.as_ref(), known_paths)
+            }
+            "typescript" | "vue_html" => {
+                resolve_ts_module_in_set(src_path, target_module, &self.tsconfig, known_paths)
+            }
+            _ => None,
+        }
+    }
+
+    /// Resolves a SQL table/index/trigger `REFERENCES`/`ON` target name (same file preferred,
+    /// then unique match across `sql_tables`).
+    pub fn resolve_sql_table_path(
+        &self,
+        src_path: &str,
+        target_name: &str,
+        sql_tables: &HashMap<String, Vec<String>>,
+    ) -> Option<String> {
+        let key = target_name.to_lowercase();
+        sql_tables.get(&key).and_then(|files| {
+            if files.iter().any(|p| p == src_path) {
+                Some(src_path.to_string())
+            } else if files.len() == 1 {
+                Some(files[0].clone())
+            } else {
+                None
+            }
+        })
+    }
+}
+
 /// Re-resolves all cross-file edges with a non-null `target_module` (plus SQL
-/// `REFERENCES`/`ON` table references) whenever the file graph changes, so
-/// adding or deleting a target file immediately updates unmodified importers.
+/// `REFERENCES`/`ON` table references) using local filesystem configs.
 pub fn resolve_edges(tx: &Transaction<'_>, root: &Path) -> Result<()> {
-    let tsconfig = load_tsconfig(root);
-    let rust_crate = load_rust_crate_info(root);
+    resolve_edges_with_config(tx, &FsConfigSource::new(root))
+}
+
+/// Re-resolves all cross-file edges using any `ConfigSource` (disk or pure in-memory).
+pub fn resolve_edges_with_config(tx: &Transaction<'_>, configs: &dyn ConfigSource) -> Result<()> {
+    let ctx = ResolverContext::load(configs);
 
     let mut path_to_id: HashMap<String, i64> = HashMap::new();
     let mut id_to_path: HashMap<i64, String> = HashMap::new();
     let mut id_to_lang: HashMap<i64, String> = HashMap::new();
+    let mut known_paths: HashSet<String> = HashSet::new();
 
     {
         let mut stmt = tx.prepare("SELECT id, path, language FROM files")?;
@@ -50,24 +134,26 @@ pub fn resolve_edges(tx: &Transaction<'_>, root: &Path) -> Result<()> {
             let (id, path, lang) = row?;
             id_to_path.insert(id, path.clone());
             id_to_lang.insert(id, lang);
+            known_paths.insert(path.clone());
             path_to_id.insert(path, id);
         }
     }
 
-    // Build SQL table/virtual_table/view lookup: lower(name) -> list of file_ids
-    let mut sql_tables: HashMap<String, Vec<i64>> = HashMap::new();
+    // Build SQL table/virtual_table/view lookup: lower(name) -> list of paths
+    let mut sql_tables: HashMap<String, Vec<String>> = HashMap::new();
     {
         let mut stmt = tx.prepare(
-            "SELECT LOWER(name), file_id FROM symbols
-             WHERE kind IN ('table', 'virtual_table', 'view')
-             ORDER BY file_id ASC",
+            "SELECT LOWER(s.name), f.path FROM symbols s
+             INNER JOIN files f ON f.id = s.file_id
+             WHERE s.kind IN ('table', 'virtual_table', 'view')
+             ORDER BY f.path ASC",
         )?;
-        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
         for row in rows {
-            let (name, file_id) = row?;
+            let (name, path) = row?;
             let list = sql_tables.entry(name).or_default();
-            if !list.contains(&file_id) {
-                list.push(file_id);
+            if !list.contains(&path) {
+                list.push(path);
             }
         }
     }
@@ -100,15 +186,9 @@ pub fn resolve_edges(tx: &Transaction<'_>, root: &Path) -> Result<()> {
             continue;
         };
         let lang = id_to_lang.get(&src_file_id).map(|s| s.as_str()).unwrap_or("");
-        let resolved = match lang {
-            "rust" => {
-                resolve_rust_module(src_path, &target_module, rust_crate.as_ref(), &path_to_id)
-            }
-            "typescript" | "vue_html" => {
-                resolve_ts_module(src_path, &target_module, &tsconfig, &path_to_id)
-            }
-            _ => None,
-        };
+        let resolved = ctx
+            .resolve_module_path(src_path, lang, &target_module, &known_paths)
+            .and_then(|p| path_to_id.get(&p).copied());
         if resolved != old_target {
             update_edge.execute(params![resolved, edge_id])?;
         }
@@ -137,16 +217,12 @@ pub fn resolve_edges(tx: &Transaction<'_>, root: &Path) -> Result<()> {
     }
 
     for (edge_id, src_file_id, target_name, old_target) in sql_edges {
-        let key = target_name.to_lowercase();
-        let resolved = sql_tables.get(&key).and_then(|files| {
-            if files.contains(&src_file_id) {
-                Some(src_file_id)
-            } else if files.len() == 1 {
-                Some(files[0])
-            } else {
-                None
-            }
-        });
+        let Some(src_path) = id_to_path.get(&src_file_id) else {
+            continue;
+        };
+        let resolved = ctx
+            .resolve_sql_table_path(src_path, &target_name, &sql_tables)
+            .and_then(|p| path_to_id.get(&p).copied());
         if resolved != old_target {
             update_edge.execute(params![resolved, edge_id])?;
         }
@@ -155,12 +231,12 @@ pub fn resolve_edges(tx: &Transaction<'_>, root: &Path) -> Result<()> {
     Ok(())
 }
 
-fn resolve_ts_module(
+fn resolve_ts_module_in_set(
     src_path: &str,
     specifier: &str,
     tsconfig: &TsConfig,
-    path_to_id: &HashMap<String, i64>,
-) -> Option<i64> {
+    known_paths: &HashSet<String>,
+) -> Option<String> {
     let spec = specifier.split('?').next().unwrap_or(specifier).split('#').next().unwrap_or(specifier).trim();
     if spec.is_empty() || spec.starts_with("http://") || spec.starts_with("https://") || spec.starts_with("node:") {
         return None;
@@ -171,11 +247,11 @@ fn resolve_ts_module(
     // 1. Relative imports (`./`, `../`, `/`)
     if spec.starts_with("./") || spec.starts_with("../") {
         let candidate = normalize_posix_join(&src_dir, spec);
-        return probe_ts_candidates(&candidate, path_to_id);
+        return probe_ts_candidates(&candidate, known_paths);
     }
     if let Some(abs_rel) = spec.strip_prefix('/') {
         let candidate = normalize_posix_path(abs_rel);
-        return probe_ts_candidates(&candidate, path_to_id);
+        return probe_ts_candidates(&candidate, known_paths);
     }
 
     // 2. tsconfig.json `paths` aliases (already anchored to repo root, sorted most-specific first)
@@ -200,8 +276,8 @@ fn resolve_ts_module(
                 target_pat.clone()
             };
             let candidate = normalize_posix_path(&expanded);
-            if let Some(id) = probe_ts_candidates(&candidate, path_to_id) {
-                return Some(id);
+            if let Some(found) = probe_ts_candidates(&candidate, known_paths) {
+                return Some(found);
             }
         }
     }
@@ -209,21 +285,21 @@ fn resolve_ts_module(
     // 3. tsconfig.json `baseUrl` fallback
     if let Some(ref base) = tsconfig.base_url {
         let candidate = normalize_posix_join(base, spec);
-        if let Some(id) = probe_ts_candidates(&candidate, path_to_id) {
-            return Some(id);
+        if let Some(found) = probe_ts_candidates(&candidate, known_paths) {
+            return Some(found);
         }
     }
 
     None
 }
 
-fn probe_ts_candidates(base: &str, path_to_id: &HashMap<String, i64>) -> Option<i64> {
+fn probe_ts_candidates(base: &str, known_paths: &HashSet<String>) -> Option<String> {
     if base.is_empty() {
         return None;
     }
     // Exact match
-    if let Some(&id) = path_to_id.get(base) {
-        return Some(id);
+    if known_paths.contains(base) {
+        return Some(base.to_string());
     }
 
     // ESM `.js` / `.mjs` / `.cjs` import pointing to `.ts` / `.tsx` / `.mts` / `.cts` source
@@ -236,8 +312,8 @@ fn probe_ts_candidates(base: &str, path_to_id: &HashMap<String, i64>) -> Option<
         if let Some(stem) = base.strip_suffix(js_ext) {
             for ext in ts_alts {
                 let cand = format!("{stem}.{ext}");
-                if let Some(&id) = path_to_id.get(&cand) {
-                    return Some(id);
+                if known_paths.contains(&cand) {
+                    return Some(cand);
                 }
             }
         }
@@ -246,28 +322,28 @@ fn probe_ts_candidates(base: &str, path_to_id: &HashMap<String, i64>) -> Option<
     // Extensionless file import
     for ext in TS_EXTS {
         let cand = format!("{base}.{ext}");
-        if let Some(&id) = path_to_id.get(&cand) {
-            return Some(id);
+        if known_paths.contains(&cand) {
+            return Some(cand);
         }
     }
 
     // Directory index import
     for idx in INDEX_FILES {
         let cand = format!("{base}/{idx}");
-        if let Some(&id) = path_to_id.get(&cand) {
-            return Some(id);
+        if known_paths.contains(&cand) {
+            return Some(cand);
         }
     }
 
     None
 }
 
-fn resolve_rust_module(
+fn resolve_rust_module_in_set(
     src_path: &str,
     specifier: &str,
     rust_crate: Option<&(String, String)>,
-    path_to_id: &HashMap<String, i64>,
-) -> Option<i64> {
+    known_paths: &HashSet<String>,
+) -> Option<String> {
     let spec = specifier.trim();
     if spec.is_empty() {
         return None;
@@ -313,8 +389,8 @@ fn resolve_rust_module(
             normalize_posix_join(&base_dir, &format!("{joined}.rs")),
             normalize_posix_join(&base_dir, &format!("{joined}/mod.rs")),
         ] {
-            if let Some(&id) = path_to_id.get(&cand) {
-                return Some(id);
+            if known_paths.contains(&cand) {
+                return Some(cand);
             }
         }
     }
@@ -335,10 +411,10 @@ fn find_rust_crate_src(src_path: &str, rust_crate: Option<&(String, String)>) ->
     "src".to_string()
 }
 
-/// Reads `<root>/Cargo.toml` to resolve the crate's normalized library name
+/// Reads `Cargo.toml` via `ConfigSource` to resolve the crate's normalized library name
 /// (`[lib] name` if present, otherwise `[package] name`, with `-` -> `_`) and its source dir.
-fn load_rust_crate_info(root: &Path) -> Option<(String, String)> {
-    let raw = fs::read_to_string(root.join("Cargo.toml")).ok()?;
+fn load_rust_crate_info(configs: &dyn ConfigSource) -> Option<(String, String)> {
+    let raw = configs.read_text("Cargo.toml")?;
     let mut section = String::new();
     let mut lib_name: Option<String> = None;
     let mut pkg_name: Option<String> = None;
@@ -430,13 +506,12 @@ fn normalize_posix_path(input: &str) -> String {
     parts.join("/")
 }
 
-fn load_tsconfig(root: &Path) -> TsConfig {
+fn load_tsconfig(configs: &dyn ConfigSource) -> TsConfig {
     let mut cfg = TsConfig::default();
     let mut visited = HashSet::new();
     for name in ["tsconfig.json", "tsconfig.app.json", "jsconfig.json"] {
-        let path = root.join(name);
-        if path.is_file() {
-            merge_tsconfig_file(&path, root, &mut cfg, &mut visited, 0);
+        if configs.exists(name) {
+            merge_tsconfig_file(name, configs, &mut cfg, &mut visited, 0);
             if !cfg.paths.is_empty() || cfg.base_url.is_some() {
                 break;
             }
@@ -446,7 +521,7 @@ fn load_tsconfig(root: &Path) -> TsConfig {
     // Fallback for Nuxt projects where `.nuxt/` hasn't been generated yet.
     let has_nuxt = ["nuxt.config.ts", "nuxt.config.js", "nuxt.config.mjs"]
         .iter()
-        .any(|f| root.join(f).is_file());
+        .any(|f| configs.exists(f));
     if has_nuxt && !cfg.paths.iter().any(|r| r.prefix == "@/" || r.prefix == "~/") {
         for prefix in ["@/", "~/"] {
             cfg.paths.push(TsPathRule {
@@ -476,23 +551,21 @@ fn load_tsconfig(root: &Path) -> TsConfig {
     cfg
 }
 
-fn resolve_tsconfig_ref(base_dir: &Path, raw_ref: &str) -> Option<PathBuf> {
+fn resolve_tsconfig_ref(base_dir: &str, raw_ref: &str, configs: &dyn ConfigSource) -> Option<String> {
     if !raw_ref.starts_with('.') {
         return None;
     }
-    let candidate = base_dir.join(raw_ref);
-    if candidate.is_file() {
+    let candidate = normalize_posix_join(base_dir, raw_ref);
+    if configs.exists(&candidate) {
         return Some(candidate);
     }
-    if candidate.is_dir() {
-        let nested = candidate.join("tsconfig.json");
-        if nested.is_file() {
-            return Some(nested);
-        }
+    let nested = normalize_posix_join(&candidate, "tsconfig.json");
+    if configs.exists(&nested) {
+        return Some(nested);
     }
-    if candidate.extension().is_none() {
-        let with_json = PathBuf::from(format!("{}.json", candidate.display()));
-        if with_json.is_file() {
+    if !candidate.ends_with(".json") {
+        let with_json = format!("{candidate}.json");
+        if configs.exists(&with_json) {
             return Some(with_json);
         }
     }
@@ -500,21 +573,21 @@ fn resolve_tsconfig_ref(base_dir: &Path, raw_ref: &str) -> Option<PathBuf> {
 }
 
 fn merge_tsconfig_file(
-    path: &Path,
-    root: &Path,
+    rel_path: &str,
+    configs: &dyn ConfigSource,
     cfg: &mut TsConfig,
-    visited: &mut HashSet<PathBuf>,
+    visited: &mut HashSet<String>,
     depth: usize,
 ) {
     if depth > 5 {
         return;
     }
-    let canon = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
-    if !visited.insert(canon) {
+    let norm_path = normalize_posix_path(rel_path);
+    if !visited.insert(norm_path.clone()) {
         return;
     }
 
-    let Ok(raw) = fs::read_to_string(path) else {
+    let Some(raw) = configs.read_text(&norm_path) else {
         return;
     };
     let clean = strip_jsonc(&raw);
@@ -522,7 +595,7 @@ fn merge_tsconfig_file(
         return;
     };
 
-    let parent_dir = path.parent().unwrap_or(root);
+    let config_dir_rel = parent_dir(&norm_path);
 
     // Follow `extends` (string or TS 5.0+ array of strings).
     if let Some(ext_val) = val.get("extends") {
@@ -532,8 +605,8 @@ fn merge_tsconfig_file(
             _ => Vec::new(),
         };
         for ext in ext_list {
-            if let Some(ext_path) = resolve_tsconfig_ref(parent_dir, ext) {
-                merge_tsconfig_file(&ext_path, root, cfg, visited, depth + 1);
+            if let Some(ext_path) = resolve_tsconfig_ref(&config_dir_rel, ext, configs) {
+                merge_tsconfig_file(&ext_path, configs, cfg, visited, depth + 1);
             }
         }
     }
@@ -543,8 +616,8 @@ fn merge_tsconfig_file(
     if let Some(refs) = val.get("references").and_then(|v| v.as_array()) {
         for r in refs {
             if let Some(ref_str) = r.get("path").and_then(|v| v.as_str()) {
-                if let Some(ref_path) = resolve_tsconfig_ref(parent_dir, ref_str) {
-                    merge_tsconfig_file(&ref_path, root, cfg, visited, depth + 1);
+                if let Some(ref_path) = resolve_tsconfig_ref(&config_dir_rel, ref_str, configs) {
+                    merge_tsconfig_file(&ref_path, configs, cfg, visited, depth + 1);
                 }
             }
         }
@@ -553,12 +626,6 @@ fn merge_tsconfig_file(
     let Some(opts) = val.get("compilerOptions").and_then(|v| v.as_object()) else {
         return;
     };
-
-    let config_dir_rel = parent_dir
-        .strip_prefix(root)
-        .ok()
-        .map(|p| normalize_posix_path(&p.to_string_lossy()))
-        .unwrap_or_default();
 
     let local_base = match opts.get("baseUrl").and_then(|v| v.as_str()) {
         Some(base_url) => {

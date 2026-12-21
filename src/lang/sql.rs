@@ -103,7 +103,7 @@ fn extract_sql_node(
                     let sym_idx = symbols.len();
                     symbols.push(ExtractedSymbol {
                         name: info.name,
-                        kind: "index",
+                        kind: info.kind,
                         signature: info.signature,
                         start_line,
                         end_line,
